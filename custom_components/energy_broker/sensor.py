@@ -1,15 +1,18 @@
-"""What waits, what was lost, and when the metered energy was last copied."""
+"""The house's power by the minute, and how the broker is doing."""
 
 from __future__ import annotations
 
 from datetime import datetime
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
-from homeassistant.core import HomeAssistant
+from homeassistant.const import UnitOfPower
+from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import BrokerConfigEntry
 from .entity import BrokerEntity
+from .power import names
+from .store import Series
 
 
 async def async_setup_entry(
@@ -19,6 +22,17 @@ async def async_setup_entry(
 ) -> None:
     """Add the sensors."""
     async_add_entities([Count(entry, "waiting"), Count(entry, "lost"), Synced(entry, "synced")])
+    broker = entry.runtime_data
+    known: set[Series] = set()
+
+    @callback
+    def add_new() -> None:
+        """Add a sensor for each power that is met for the first time."""
+        found = names(broker.data.power)
+        async_add_entities(Power(entry, one, found[one]) for one in found.keys() - known)
+        known.update(found)
+
+    entry.async_on_unload(broker.async_add_listener(add_new))
 
 
 class Count(BrokerEntity, SensorEntity):
@@ -42,3 +56,28 @@ class Synced(BrokerEntity, SensorEntity):
     def native_value(self) -> datetime | None:
         """The time, once there is one."""
         return self.coordinator.data.synced
+
+
+class Power(BrokerEntity, SensorEntity):
+    """One power, averaged over the last full minute."""
+
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+    _attr_entity_category = None
+
+    def __init__(self, entry: BrokerConfigEntry, series: Series, name: str) -> None:
+        """Name it after its circuit."""
+        super().__init__(entry, f"{series.device} {series.quantity}")
+        self._series = series
+        self._attr_name = name
+
+    @property
+    def available(self) -> bool:
+        """Whether its panel is heard."""
+        return super().available and self._series in self.coordinator.data.power
+
+    @property
+    def native_value(self) -> int | None:
+        """The average."""
+        return self.coordinator.data.power.get(self._series)

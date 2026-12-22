@@ -5,20 +5,23 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
+from pathlib import Path
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import Event, HomeAssistant
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.sun import is_up
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from . import span_cloud, utility
-from .buffer import Buffer
+from . import power, span_cloud, statistics, utility
+from .buffer import Batch, Buffer
+from .journal import Journal
 from .span_local import PanelTap, coordinator, panel_entries
 from .store import UNAVAILABLE, Series, Store
 
@@ -30,12 +33,31 @@ PLATFORMS = (Platform.BINARY_SENSOR, Platform.SENSOR)
 # A day at the 35 readings a second measured on both panels: 55 MB, and only while the
 # NAS is away.
 BUFFER_LIMIT = 3_100_000
-WRITE_EVERY = 5
-SYNC_EVERY = timedelta(hours=6)
-RETRY_SYNC = timedelta(minutes=10)
+BYTES_EACH = 18
+LISTEN_EVERY = 5
+MINUTE = 60
+HOUR = 3600
+# Everything goes to the NAS together once an hour, when SPAN has the hour's last minute.
+PAST_THE_HOUR = 180
+RETRY_SYNC = 600
+# Each hour looks two hours back for late minutes; every sixth, a day back.
+OVERLAP = timedelta(hours=2)
+LONG_OVERLAP = timedelta(days=1)
+LONG_EVERY = 6
 # Main power changes every second or two, so a panel this quiet has stopped.
 SILENT_AFTER = 60
 NOTICE_AFTER = 600
+
+
+def next_write(now: float) -> float:
+    """Return when the hour's data goes to the NAS next."""
+    return ((now - PAST_THE_HOUR) // HOUR + 1) * HOUR + PAST_THE_HOUR
+
+
+def journal_path(hass: HomeAssistant) -> Path:
+    """Return where the waiting readings are kept."""
+    return Path(hass.config.path(".storage", f"{DOMAIN}.readings"))
+
 
 type BrokerConfigEntry = ConfigEntry[Broker]
 
@@ -49,6 +71,7 @@ class Status:
     waiting: int = 0
     lost: int = 0
     synced: datetime | None = None
+    power: Mapping[Series, int] = field(default_factory=dict)
 
     @property
     def recording(self) -> bool:
@@ -65,15 +88,40 @@ class Broker(DataUpdateCoordinator[Status]):
         self.data = Status()
         self.store = store
         self.buffer = Buffer(BUFFER_LIMIT)
+        self._journal = Journal(journal_path(hass), BUFFER_LIMIT * BYTES_EACH)
+        self._unsaved = Batch()
+        self._means = power.Means()
+        self._averaged: dict[int, Series] = {}
+        self._power: dict[Series, int] = {}
+        self._heard: dict[str, float] = {}
         self._known: dict[Series, int] = {}
         self._taps: dict[str, PanelTap] = {}
         self._writing = asyncio.Lock()
         self._nas = False
+        self._write_at = 0.0
+        self._minute = 0.0
         self._synced: datetime | None = None
         self._good = time.time()
 
     def _number(self, series: Series) -> int:
-        return self._known.setdefault(series, len(self._known))
+        number = self._known.setdefault(series, len(self._known))
+        if power.wanted(series):
+            self._averaged[number] = series
+        return number
+
+    def restore(self) -> None:
+        """Take back what waited when Home Assistant last stopped."""
+        self._journal.restore(self._number, self.buffer.add)
+
+    def add(self, series: int, at: float, value: float) -> None:
+        """Take one reading."""
+        self.buffer.add(series, at, value)
+        self._unsaved.series.append(series)
+        self._unsaved.at.append(at)
+        self._unsaved.value.append(value)
+        if series in self._averaged:
+            self._means.add(series, at, value)
+            self._heard[self._averaged[series].device] = at
 
     def listen(self) -> None:
         """Follow every panel's current connection."""
@@ -81,9 +129,22 @@ class Broker(DataUpdateCoordinator[Status]):
         for gone in self._taps.keys() - entries.keys():
             self._taps.pop(gone).stop()
         for entry_id, entry in entries.items():
-            tap = self._taps.setdefault(entry_id, PanelTap(self._number, self.buffer.add))
+            tap = self._taps.setdefault(entry_id, PanelTap(self._number, self.add))
             source = coordinator(entry)
             tap.watch(getattr(source.client, "adapter", None) if source else None)
+
+    async def save(self) -> None:
+        """Put the readings since the last time on Home Assistant's disk."""
+        async with self._writing:
+            batch, self._unsaved = self._unsaved, Batch()
+            if not batch.series:
+                return
+            try:
+                await self.hass.async_add_executor_job(
+                    self._journal.append, list(self._known), batch
+                )
+            except OSError as err:
+                _LOGGER.warning("The waiting readings are in memory only: %s", err)
 
     async def write(self) -> None:
         """Send what waits to the NAS, oldest first, until none is left or it fails."""
@@ -94,7 +155,9 @@ class Broker(DataUpdateCoordinator[Status]):
                     await self.store.add_readings(known, batch)
                     self.buffer.written(batch)
                     known = list(self._known)
+                self._unsaved = Batch()
                 self._nas = True
+                await self.hass.async_add_executor_job(self._journal.clear)
             except UNAVAILABLE as err:
                 if self._nas:
                     _LOGGER.warning("The NAS does not take readings; keeping them: %s", err)
@@ -103,13 +166,28 @@ class Broker(DataUpdateCoordinator[Status]):
     def report(self) -> None:
         """Publish the state, and raise a notice when recording has stopped for a while."""
         now = time.time()
+        if now - self._minute >= MINUTE:
+            self._minute = now // MINUTE * MINUTE
+            means = {
+                self._averaged[one]: mean
+                for one, mean in self._means.take(now).items()
+                if now - self._heard[self._averaged[one].device] <= SILENT_AFTER
+            }
+            self._power = power.house(means, is_up(self.hass))
         titles = {entry.entry_id: entry.title for entry in panel_entries(self.hass)}
         silent = tuple(
             titles[entry_id]
             for entry_id, tap in self._taps.items()
             if now - tap.last > SILENT_AFTER
         )
-        status = Status(self._nas, silent, len(self.buffer), self.buffer.lost, self._synced)
+        status = Status(
+            self._nas,
+            silent,
+            0 if self._nas else len(self.buffer),
+            self.buffer.lost,
+            self._synced,
+            self._power,
+        )
         self.async_set_updated_data(status)
         if status.recording:
             self._good = now
@@ -128,15 +206,22 @@ class Broker(DataUpdateCoordinator[Status]):
             )
 
     async def record(self) -> None:
-        """Listen and write, for as long as Home Assistant runs."""
+        """Listen, keep and write, for as long as Home Assistant runs."""
+        saved = 0.0
         while True:
             self.listen()
-            await self.write()
+            now = time.time()
+            if now >= self._write_at:
+                await self.write()
+                self._write_at = next_write(now) if self._nas else now + MINUTE
+            if now - saved >= MINUTE:
+                await self.save()
+                saved = now
             self.report()
-            await asyncio.sleep(WRITE_EVERY)
+            await asyncio.sleep(LISTEN_EVERY)
 
-    async def sync(self) -> bool:
-        """Copy the metered energy; whether all of it worked."""
+    async def sync(self, *, long: bool = True) -> bool:
+        """Copy the metered energy and bring the hours up to date; whether all of it worked."""
 
         async def attempt(name: str, job: Callable[[], Awaitable[int]]) -> bool:
             try:
@@ -150,28 +235,43 @@ class Broker(DataUpdateCoordinator[Status]):
         done = [
             await attempt(
                 f"{entry.title} history",
-                partial(span_cloud.sync, self.hass, entry, self.store),
+                partial(
+                    span_cloud.sync,
+                    self.hass,
+                    entry,
+                    self.store,
+                    LONG_OVERLAP if long else OVERLAP,
+                ),
             )
             for entry in panel_entries(self.hass)
         ]
-        done.append(await attempt("Utility meters", partial(utility.sync, self.hass, self.store)))
+        if long:
+            done.append(
+                await attempt("Utility meters", partial(utility.sync, self.hass, self.store))
+            )
+        done.append(await attempt("Hourly energy", self.store.refresh_hours))
+        done.append(await attempt("Statistics", partial(statistics.sync, self.hass, self.store)))
         if all(done):
             self._synced = dt_util.utcnow()
         return all(done)
 
     async def keep_synced(self) -> None:
-        """Copy the metered energy every few hours."""
+        """Copy the metered energy every hour, just after the readings."""
         # The panels' first readings show that the SPAN integration is ready.
         while not self._nas or not all(tap.last for tap in self._taps.values()):
-            await asyncio.sleep(WRITE_EVERY)
+            await asyncio.sleep(LISTEN_EVERY)
+        long = True
         while True:
-            wait = SYNC_EVERY if await self.sync() else RETRY_SYNC
-            await asyncio.sleep(wait.total_seconds())
+            done = await self.sync(long=long)
+            now = time.time()
+            await asyncio.sleep(next_write(now) + MINUTE - now if done else RETRY_SYNC)
+            long = not done or time.time() // HOUR % LONG_EVERY == 0
 
     async def stop(self, _event: Event | None = None) -> None:
         """Stop listening and write what is left."""
         for tap in self._taps.values():
             tap.stop()
+        await self.save()
         await self.write()
         await self.store.close()
 
@@ -179,6 +279,7 @@ class Broker(DataUpdateCoordinator[Status]):
 async def async_setup_entry(hass: HomeAssistant, entry: BrokerConfigEntry) -> bool:
     """Start the broker. It starts without the NAS too, and keeps what it hears."""
     broker = entry.runtime_data = Broker(hass, entry, Store(entry.data))
+    await hass.async_add_executor_job(broker.restore)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_create_background_task(hass, broker.record(), "energy_broker record")
     entry.async_create_background_task(hass, broker.keep_synced(), "energy_broker sync")
@@ -192,3 +293,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: BrokerConfigEntry) -> b
     if unloaded:
         await entry.runtime_data.stop()
     return unloaded
+
+
+async def async_remove_entry(hass: HomeAssistant, _entry: BrokerConfigEntry) -> None:
+    """Leave nothing behind on Home Assistant's disk."""
+    await hass.async_add_executor_job(partial(journal_path(hass).unlink, missing_ok=True))

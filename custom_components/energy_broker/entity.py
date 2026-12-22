@@ -13,7 +13,7 @@ class BrokerEntity(CoordinatorEntity[Broker]):
     """One figure about the broker itself."""
 
     _attr_has_entity_name = True
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_category: EntityCategory | None = EntityCategory.DIAGNOSTIC
 
     def __init__(self, entry: BrokerConfigEntry, key: str) -> None:
         """Name it by its key."""

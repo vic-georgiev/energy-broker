@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
 
@@ -14,7 +16,16 @@ from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant.common import MockConfigEntry
 
-from custom_components.energy_broker import DOMAIN, NOTICE_AFTER, SILENT_AFTER, Broker
+from custom_components.energy_broker import (
+    DOMAIN,
+    HOUR,
+    MINUTE,
+    NOTICE_AFTER,
+    SILENT_AFTER,
+    Broker,
+    journal_path,
+    next_write,
+)
 from custom_components.energy_broker.store import Store
 
 from .panel import adapter, publish, runtime
@@ -43,6 +54,12 @@ def database() -> Iterator[Database]:
         patch.object(Broker, "keep_synced"),
     ):
         yield found
+
+
+@pytest.fixture(autouse=True)
+def config_folder(hass: HomeAssistant, tmp_path: Any) -> None:
+    hass.config.config_dir = str(tmp_path)
+    (tmp_path / ".storage").mkdir()
 
 
 @pytest.fixture
@@ -135,3 +152,98 @@ async def test_set_up_names_the_problem(
         form = await hass.config_entries.flow.async_configure(form["flow_id"], SETTINGS)
     assert form["type"] is FlowResultType.CREATE_ENTRY
     await hass.async_block_till_done()
+
+
+def test_writes_once_an_hour_just_after_it() -> None:
+    hour = 1_797_980_400
+    assert next_write(hour) == hour + 180
+    assert next_write(hour + 180) == hour + HOUR + 180
+    assert next_write(hour + 1000) == hour + HOUR + 180
+
+
+async def test_the_loop_waits_for_the_hour(
+    hass: HomeAssistant, broker: Broker, database: Database, freezer: Any
+) -> None:
+    freezer.move_to("2026-12-22 23:10:00")
+    # The broker that was set up has a loop of its own; run one by hand instead.
+    panel = broker.panel
+    assert await hass.config_entries.async_unload(broker.config_entry.entry_id)
+    broker = Broker(hass, broker.config_entry, Store(SETTINGS))
+    waits: list[float] = []
+
+    async def sleep(seconds: float) -> None:
+        waits.append(seconds)
+        freezer.tick(seconds)
+        publish(panel.runtime_data.coordinator.client.adapter, f"{len(waits)}.5")
+        if len(waits) == 2 * HOUR / 5:
+            raise InterruptedError
+
+    with (
+        patch("custom_components.energy_broker.asyncio", SimpleNamespace(sleep=sleep)),
+        patch.object(broker, "write", wraps=broker.write) as write,
+        patch.object(broker, "save", wraps=broker.save) as save,
+        pytest.raises(InterruptedError),
+    ):
+        await broker.record()
+    # At the start, 00:03 and 01:03; and on the Green's disk each minute.
+    assert write.call_count == 3
+    assert save.call_count == 2 * HOUR / MINUTE
+
+
+async def test_a_power_cut_loses_nothing_saved(
+    hass: HomeAssistant, broker: Broker, database: Database
+) -> None:
+    await step(broker)
+    source = broker.panel.runtime_data.coordinator.client.adapter
+    database.values.clear()
+    for value in range(3):
+        publish(source, f"{value}.25")
+        await broker.save()
+    with journal_path(hass).open("ab") as file:
+        file.write(b'{"series": [], "count": 9}\nbroken off')
+    after = Broker(hass, broker.config_entry, Store(SETTINGS))
+    after.restore()
+    assert len(after.buffer) == 3
+    # It goes on in the same file, also with series it had not met.
+    after.listen()
+    await after.save()
+    again = Broker(hass, broker.config_entry, Store(SETTINGS))
+    again.restore()
+    assert list(again._known) == list(after._known)
+    assert len(again.buffer) == len(after.buffer)
+    await again.write()
+    assert database.values[:3] == [0.25, 1.25, 2.25]
+    assert not journal_path(hass).exists()
+    await broker.write()
+
+
+async def test_a_full_disk_does_not_stop_recording(broker: Broker, database: Database) -> None:
+    await step(broker)
+    database.values.clear()
+    publish(broker.panel.runtime_data.coordinator.client.adapter, "5.5")
+    with patch.object(broker._journal, "append", side_effect=OSError("full")):
+        await broker.save()
+    await broker.write()
+    assert database.values == [5.5]
+
+
+async def test_power_by_the_minute(hass: HomeAssistant, broker: Broker, freezer: Any) -> None:
+    source = broker.panel.runtime_data.coordinator.client.adapter
+    freezer.move_to("2026-12-22 23:20:00")
+    broker._minute = time.time()
+    publish(source, "-100")
+    broker._means.take(time.time())
+    freezer.tick(45)
+    publish(source, "-300")
+    freezer.tick(15)
+    await step(broker)
+    circuits = [
+        one
+        for one in hass.states.async_all("sensor")
+        if one.attributes.get("device_class") == "power"
+    ]
+    assert len(circuits) > 5
+    assert "150" in {one.state for one in circuits}
+    freezer.tick(SILENT_AFTER + 1)
+    await step(broker)
+    assert {hass.states.get(one.entity_id).state for one in circuits} == {"unavailable"}

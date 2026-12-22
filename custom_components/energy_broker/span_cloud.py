@@ -20,8 +20,6 @@ from .store import Interval, Series, Store
 SOURCE = "span_cloud"
 MINUTE = 60
 KEPT = timedelta(days=36)
-# Some minutes reach SPAN late, so each run starts this long before the record's end.
-OVERLAP = timedelta(days=1)
 WINDOW = timedelta(hours=6)
 
 # SPAN's house figures, as (into, out of) pairs where it meters both directions.
@@ -62,8 +60,11 @@ def intervals(fetched: Mapping[str, Iterable[Any]], now: datetime) -> list[Inter
     return out
 
 
-async def sync(hass: HomeAssistant, entry: ConfigEntry, store: Store) -> int:
-    """Bring one panel's minutes up to date; return how many were new or revised."""
+async def sync(hass: HomeAssistant, entry: ConfigEntry, store: Store, overlap: timedelta) -> int:
+    """Bring one panel's minutes up to date; return how many were new or revised.
+
+    Some minutes reach SPAN late, so this starts `overlap` before the record's end.
+    """
     # Imported here: the SPAN integration loads its cloud client only when asked.
     from custom_components.span_panel.cloud.link import (  # noqa: PLC0415
         async_linked_cloud_panel,
@@ -79,7 +80,7 @@ async def sync(hass: HomeAssistant, entry: ConfigEntry, store: Store) -> int:
     device = model(source.client.adapter)
     now = dt_util.utcnow()
     end = await store.latest_energy(SOURCE, device, MINUTE)
-    start = max(end - OVERLAP, now - KEPT) if end else now - KEPT
+    start = max(end - overlap, now - KEPT) if end else now - KEPT
     changed = 0
     async with async_linked_cloud_panel(hass, entry, source.data) as panel:
         while start < now:

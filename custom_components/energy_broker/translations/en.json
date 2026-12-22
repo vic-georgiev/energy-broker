@@ -28,7 +28,7 @@
   "issues": {
     "not_recording": {
       "title": "Energy readings are not being recorded",
-      "description": "Nothing has come through for ten minutes from: {what}. Readings are kept in memory for about a day while the NAS is away; energy by the minute is filled in from SPAN afterwards."
+      "description": "Nothing has come through for ten minutes from: {what}. Readings are kept in Home Assistant for about a day while the NAS is away; energy by the minute is filled in from SPAN afterwards."
     }
   }
 }

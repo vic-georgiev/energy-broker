@@ -82,7 +82,7 @@ async def test_continues_where_the_record_ends(
         )
     }
     with patch.dict(sys.modules, {**parents, LINK: link, HISTORY: history}):
-        changed = await span_cloud.sync(hass, entry, kept)
+        changed = await span_cloud.sync(hass, entry, kept, timedelta(days=1))
 
     assert windows[0][0] == int((now - asked).timestamp() * 1000)
     assert windows[-1][1] == int(now.timestamp() * 1000)
