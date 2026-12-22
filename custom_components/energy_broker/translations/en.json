@@ -1,0 +1,34 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Energy database",
+        "description": "The TimescaleDB database that keeps the record. Its user must own it.",
+        "data": { "host": "Address", "database": "Database", "user": "User", "password": "Password" }
+      },
+      "reconfigure": {
+        "title": "Energy database",
+        "data": { "host": "Address", "database": "Database", "user": "User", "password": "Password" }
+      }
+    },
+    "error": {
+      "cannot_connect": "The database could not be reached or prepared.",
+      "invalid_auth": "The database refused the user or password."
+    },
+    "abort": { "reconfigure_successful": "The database settings were changed." }
+  },
+  "entity": {
+    "binary_sensor": { "recording": { "name": "Recording" } },
+    "sensor": {
+      "waiting": { "name": "Readings waiting", "unit_of_measurement": "readings" },
+      "lost": { "name": "Readings lost", "unit_of_measurement": "readings" },
+      "synced": { "name": "Metered energy copied" }
+    }
+  },
+  "issues": {
+    "not_recording": {
+      "title": "Energy readings are not being recorded",
+      "description": "Nothing has come through for ten minutes from: {what}. Readings are kept in memory for about a day while the NAS is away; energy by the minute is filled in from SPAN afterwards."
+    }
+  }
+}

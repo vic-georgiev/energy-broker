@@ -1,0 +1,14 @@
+{
+  "domain": "energy_broker",
+  "name": "Energy broker",
+  "after_dependencies": ["opower", "recorder", "span_panel"],
+  "codeowners": ["@vic-georgiev"],
+  "config_flow": true,
+  "documentation": "https://github.com/vic-georgiev/span",
+  "integration_type": "service",
+  "iot_class": "local_push",
+  "loggers": ["custom_components.energy_broker"],
+  "requirements": ["asyncpg==0.32.0"],
+  "single_config_entry": true,
+  "version": "0.1.0"
+}
