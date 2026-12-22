@@ -15,8 +15,8 @@ itself, up to the 36 days SPAN keeps.
 
 ## Install
 
-Copy `custom_components/energy_broker` into Home Assistant's `custom_components`, restart,
-and add **Energy broker** with the database's address, user and password. The user must own
+In Home Assistant, open **Settings > Marketplace**, choose **Add from link**, and enter
+`vic-georgiev/energy-broker`. Install it, then add **Energy broker** under **Devices & services** with the database's address, user and password. The user must own
 the database, and `timescaledb` must be enabled in it.
 
 ## Reading the data
