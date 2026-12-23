@@ -51,6 +51,9 @@ METERS = (
     Meter("PG&E", "gas", r"opower:pge_gas_\w+_energy_consumption", None, WH_PER_THERM),
 )
 
+# PG&E's own prices: both tiers and the public purpose surcharge, without the city's tax.
+GAS_COST = r"opower:pge_gas_\w+_energy_cost"
+
 type Sums = Sequence[tuple[float, float]]
 
 
@@ -83,6 +86,25 @@ def intervals(meter: Meter, into: Sums, back: Sums) -> list[Interval]:
         )
         for start, (seconds, used) in usage(into).items()
     ]
+
+
+def _gas(hass: HomeAssistant, start: datetime, end: datetime) -> dict[str, float | None]:
+    meter = METERS[1]
+    known = [one["statistic_id"] for one in list_statistic_ids(hass, statistic_type="sum")]
+    out: dict[str, float | None] = {"therms": None, "cost": None, "until": None}
+    for name, pattern in (("therms", meter.into), ("cost", GAS_COST)):
+        for one in known:
+            if re.fullmatch(pattern, one):
+                rows = statistics_during_period(hass, start, end, {one}, "hour", None, {"change"})
+                if found := rows.get(one):
+                    out[name] = sum(row["change"] or 0.0 for row in found)
+                    out["until"] = found[-1]["start"] * 1000
+    return out
+
+
+async def gas(hass: HomeAssistant, start: datetime, end: datetime) -> dict[str, float | None]:
+    """Return the gas used between two times, its cost, and the last day PG&E has sent, in ms."""
+    return await get_instance(hass).async_add_executor_job(_gas, hass, start, end)
 
 
 def _read(hass: HomeAssistant) -> list[tuple[Meter, Sums, Sums]]:

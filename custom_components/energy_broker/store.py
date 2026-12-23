@@ -319,6 +319,45 @@ SELECT series_id, start, 3600, greatest(wh, 0), NULL
 FROM hours, LATERAL (VALUES ($4::int, main - grid), ($5::int, main - battery)) AS one (series_id, wh)
 WHERE wh IS NOT NULL
 """
+# The house's money. What the house used at the grid's prices, less what the solar and the
+# battery saved, is what the grid cost: solar sent out saves only what it is paid. Hours
+# where the house is not known count for the grid alone.
+HOUSE_COSTS = """
+WITH hour AS (
+    SELECT start, seconds,
+        max(wh_in) FILTER (WHERE quantity = 'load') / 1000 AS load,
+        max(wh_in) FILTER (WHERE quantity = 'solar') / 1000 AS solar,
+        max(wh_in) FILTER (WHERE quantity = 'grid') / 1000 AS bought,
+        max(wh_out) FILTER (WHERE quantity = 'grid') / 1000 AS sold,
+        max(wh_in) FILTER (WHERE name = $3) / 1000 AS charged,
+        max(wh_out) FILTER (WHERE name = $3) / 1000 AS discharged
+    FROM energy JOIN series ON id = series_id
+    WHERE source = 'house' AND seconds IN (3600, 86400) AND start >= $1 AND start < $2
+    GROUP BY start, seconds
+)
+SELECT sum(load) AS load, sum(load * buy) AS load_cost,
+    sum(solar) AS solar, sum(solar * buy - coalesce(sold, 0) * (buy - sell)) AS solar_saved,
+    sum(charged) AS charged, sum(discharged) AS discharged,
+    sum((discharged - charged) * buy) AS battery_saved,
+    sum(bought) AS bought, sum(bought * buy) AS bought_cost,
+    sum(sold) AS sold, sum(sold * sell) AS sold_credit,
+    count(*) FILTER (WHERE seconds = 3600 AND bought IS NOT NULL AND load IS NULL) AS unknown_hours,
+    count(*) FILTER (WHERE seconds = 86400) AS unpriced_days
+FROM hour LEFT JOIN price ON price.start = hour.start AND seconds = 3600
+"""
+# Each circuit by rate period; `extra` is what the hours above the day's lowest price added.
+CIRCUIT_COSTS = """
+WITH priced AS (
+    SELECT *, buy - min(buy) OVER (PARTITION BY (start AT TIME ZONE $3)::date) AS above
+    FROM price WHERE start >= $1 AND start < $2
+)
+SELECT device, quantity, name, spaces, period, sum(wh_in::float8) / 1000 AS kwh,
+    sum(wh_in::float8 * buy) / 1000 AS cost, sum(wh_in::float8 * above) / 1000 AS extra
+FROM energy JOIN series ON id = series_id JOIN priced USING (start)
+WHERE source = 'house' AND seconds = 3600 AND spaces IS NOT NULL
+GROUP BY id, period
+ORDER BY id
+"""
 REVISE = """
 ON CONFLICT (series_id, seconds, start) DO UPDATE
 SET wh_in = excluded.wh_in, wh_out = excluded.wh_out
@@ -616,6 +655,24 @@ class Store:
                     minutes,
                 )
         return len(dropped)
+
+    async def costs(
+        self, start: datetime, end: datetime, zone: str
+    ) -> tuple[dict[str, float | None], list[tuple[Series, str, float, float, float]]]:
+        """Return the house's energy and money between two times, and each circuit's by period."""
+        db = await self._db()
+        house = await db.fetchrow(HOUSE_COSTS, start, end, BATTERY_NAME)
+        rows = await db.fetch(CIRCUIT_COSTS, start, end, zone)
+        return dict(house), [
+            (
+                Series("house", device, quantity, name, tuple(spaces)),
+                period,
+                kwh,
+                cost,
+                extra,
+            )
+            for device, quantity, name, spaces, period, kwh, cost, extra in rows
+        ]
 
     async def hour_series(self) -> dict[int, Series]:
         """Return the series that have best hours, by id, and the grid's cost."""

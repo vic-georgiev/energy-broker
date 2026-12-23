@@ -1,7 +1,7 @@
 {
   "domain": "energy_broker",
   "name": "Energy broker",
-  "after_dependencies": ["opower", "recorder", "span_panel"],
+  "after_dependencies": ["frontend", "http", "opower", "recorder", "span_panel"],
   "codeowners": ["@vic-georgiev"],
   "config_flow": true,
   "documentation": "https://github.com/vic-georgiev/energy-broker",
@@ -11,5 +11,5 @@
   "loggers": ["custom_components.energy_broker"],
   "requirements": ["asyncpg==0.32.0"],
   "single_config_entry": true,
-  "version": "0.3.1"
+  "version": "0.4.0"
 }

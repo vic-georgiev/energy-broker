@@ -24,6 +24,10 @@ Home Assistant gets:
 - **Prices:** what a kWh costs and earns now, the rate period, and when it changes next.
 - **Costs, by the hour:** `Grid cost` and `Credit for energy sent to the grid`. Fixed charges and
   taxes are not in them.
+- **A card for dashboards,** `custom:energy-broker-costs`: what electricity and gas cost by day,
+  month or year, what solar and battery save, and every appliance's cost by rate period. Solar
+  sent to the grid saves only what it is paid. Appliances are priced as if the grid supplied
+  them. Gas costs are PG&E's own.
 - **Power events:** `event.energy_broker_power_event` tells of outages, grid services, overloads
   and panels that fall silent. Overloads need the SPAN integration's current monitoring to be
   on and to send its alerts to the event bus.

@@ -15,13 +15,15 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
 from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
+from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import issue_registry as ir
 from homeassistant.helpers.storage import Store as Saved
 from homeassistant.helpers.sun import is_up
+from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from . import events, power, rates, span_cloud, statistics, utility
+from . import costs, events, power, rates, span_cloud, statistics, utility
 from .buffer import Batch, Buffer
 from .journal import Journal
 from .span_local import PanelTap, coordinator, panel_entries
@@ -30,6 +32,7 @@ from .store import UNAVAILABLE, Series, Store
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "energy_broker"
+CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
 PLATFORMS = (Platform.BINARY_SENSOR, Platform.EVENT, Platform.SENSOR)
 
 # A day at the 35 readings a second measured on both panels: 55 MB, and only while the
@@ -401,6 +404,12 @@ class Broker(DataUpdateCoordinator[Status]):
         await self.save()
         await self.write()
         await self.store.close()
+
+
+async def async_setup(hass: HomeAssistant, _config: ConfigType) -> bool:
+    """Offer the costs to the dashboards."""
+    await costs.register(hass)
+    return True
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: BrokerConfigEntry) -> bool:
