@@ -79,6 +79,7 @@ def database() -> Iterator[Database]:
         patch.object(Store, "add_plan", side_effect=found.add_plan),
         patch.object(Store, "set_prices", return_value=0),
         patch.object(Store, "set_used_prices", return_value=0),
+        patch.object(Store, "condense", return_value=0),
         patch.object(Broker, "keep_synced"),
     ):
         yield found
@@ -211,11 +212,12 @@ async def test_the_loop_waits_for_the_hour(
         patch("custom_components.energy_broker.asyncio", SimpleNamespace(sleep=sleep)),
         patch.object(broker, "write", wraps=broker.write) as write,
         patch.object(broker, "save", wraps=broker.save) as save,
+        patch.object(broker, "condense") as condense,
         pytest.raises(InterruptedError),
     ):
         await broker.record()
     # At the start, 00:03 and 01:03; and on the Green's disk each minute.
-    assert write.call_count == 3
+    assert write.call_count == condense.call_count == 3
     assert save.call_count == 2 * HOUR / MINUTE
 
 
@@ -486,7 +488,7 @@ async def test_price_sensors(hass: HomeAssistant, broker: Broker, freezer: Any) 
 
 async def test_nothing_is_cleared_while_an_event_waits(broker: Broker, database: Database) -> None:
     await step(broker)
-    with patch.object(Store, "tidy", return_value=1) as tidy:
+    with patch.object(Store, "tidy", return_value=0) as tidy:
         broker._events.append(database.events[0])
         await broker._tidy()
         tidy.assert_not_called()
@@ -494,3 +496,34 @@ async def test_nothing_is_cleared_while_an_event_waits(broker: Broker, database:
         await broker._tidy()
     readings, around, minutes = tidy.call_args.args
     assert (readings.days, around.seconds, minutes) == (7, 600, None)
+
+
+async def test_a_notice_when_readings_cannot_be_deleted(
+    hass: HomeAssistant, broker: Broker, database: Database
+) -> None:
+    await step(broker)
+    issues = ir.async_get(hass)
+    with patch.object(Store, "tidy", side_effect=(12, 0)):
+        await broker._tidy()
+        found = issues.async_get_issue(DOMAIN, "minutes_missing")
+        assert found and found.translation_placeholders == {"minutes": "12"}
+        await broker._tidy()
+    assert issues.async_get_issue(DOMAIN, "minutes_missing") is None
+
+
+async def test_condenses_from_the_oldest_reading_written(broker: Broker) -> None:
+    source = broker.panel.runtime_data.coordinator.client.adapter
+    await step(broker)
+    publish(source, "7.5")
+    first = broker.buffer.oldest().at[0]
+    broker._oldest = None
+    await broker.write()
+    with patch.object(Store, "condense", side_effect=(ConnectionRefusedError, 3, 0)) as condense:
+        await broker.condense()
+        publish(source, "8.5")
+        await broker.write()
+        await broker.condense()
+        await broker.condense()
+    oldest = [call.args[1] for call in condense.call_args_list]
+    at = pytest.approx(first, abs=1e-3)
+    assert [one and one.timestamp() for one in oldest] == [at, at, None]

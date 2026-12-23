@@ -80,6 +80,10 @@ SMUD's Critical Peak events are not known to the broker, so their extra price is
 ## Reading the data
 
 - `reading`: panels publish changes only, so a value holds until the next one.
+- `reading_minute`: every minute of the readings, for good. `seconds` is how much of the minute is
+  known, so energy is `mean * seconds`, never `mean * 60`. No row: the panel was not heard.
+  Readings are deleted only once their minutes are here.
+- `fact`: breaker ratings and other numbers that hardly ever change: the first value, each change.
 - `energy`: a total uses one `source` and one `seconds`, never several together. Source
   `house` has the best hours.
 - `hourly`: the best hours with their rate period, cost and credit, one row per circuit. The

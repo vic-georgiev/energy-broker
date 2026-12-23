@@ -10,6 +10,7 @@ import pytest
 from ebus_panel_sim import load_reference_capture
 
 from custom_components.energy_broker import span_cloud, utility
+from custom_components.energy_broker.minutes import PRIVATE
 from custom_components.energy_broker.span_local import PanelTap, devices, number
 from custom_components.energy_broker.store import Series
 
@@ -35,15 +36,16 @@ class Heard:
 
 
 @pytest.mark.parametrize("name", PANELS)
-def test_every_number_a_panel_holds_is_its_own_series(name: str) -> None:
+def test_every_number_but_the_location_is_its_own_series(name: str) -> None:
     heard = Heard()
     heard.tap.watch(adapter(name))
     expected = [
         value
         for device in load_reference_capture(name).tree.values()
-        for value in device.properties.values()
-        if number(value) is not None
+        for topic, value in device.properties.items()
+        if number(value) is not None and topic not in PRIVATE
     ]
+    assert not [one for one in heard.series if one.quantity.endswith(PRIVATE)]
     assert len(heard.readings) == len(expected)
     assert len({one.quantity for one in heard.series}) == len(expected)
     assert sorted(value for _, value in heard.readings) == sorted(float(one) for one in expected)

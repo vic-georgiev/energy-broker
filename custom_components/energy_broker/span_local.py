@@ -15,6 +15,7 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
+from .minutes import PRIVATE
 from .store import Series
 
 DOMAIN = "span_panel"
@@ -117,7 +118,7 @@ class PanelTap:
 
     def _changed(self, device: str, node: str, prop: str, value: str | None) -> None:
         reading = number(value)
-        if reading is None:
+        if reading is None or f"{node}/{prop}" in PRIVATE:
             return
         key = (device, node, prop)
         if key not in self._known and not self._describe(key):

@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
 import asyncpg
 
+from . import minutes
 from .buffer import Batch
 from .events import DETAILED, Event
 from .mix import Flow, used_prices
@@ -18,6 +20,11 @@ BEGINNING = datetime(2000, 1, 1, tzinfo=UTC)
 UNAVAILABLE = (OSError, asyncpg.PostgresError, asyncpg.InterfaceError)
 
 ROWS_AT_ONCE = 5000
+# How much is condensed at once: about 750,000 readings.
+CONDENSED_AT_ONCE = timedelta(hours=6)
+# Each run goes this far back, for readings that came late.
+CONDENSED_AGAIN = timedelta(hours=2)
+_LOGGER = logging.getLogger(__name__)
 # Home Assistant calls the gas figure CCF. PG&E's meter counts whole CCF, and what arrives
 # is that count times a factor near 1.07 that changes from month to month: therms.
 WH_PER_THERM = 29_307.1
@@ -470,7 +477,7 @@ class Store:
                 max_size=2,
             )
             try:
-                await pool.execute(SCHEMA)
+                await pool.execute(SCHEMA + minutes.SCHEMA)
             except BaseException:
                 pool.terminate()
                 raise
@@ -522,6 +529,52 @@ class Store:
             batch.at,
             batch.value,
         )
+
+    async def condense(self, until: datetime, oldest: datetime | None = None) -> int:
+        """Condense the readings up to a time; return how many minutes were new or revised.
+
+        It begins where the last run ended, or at the `oldest` reading written since.
+        """
+        db = await self._db()
+        first, done = await db.fetchrow(
+            "SELECT (SELECT min(at) FROM reading), (SELECT max(minute) FROM reading_minute)"
+        )
+        if first is None:
+            return 0
+        since = min(one for one in (oldest, done or first, until - CONDENSED_AGAIN) if one)
+        if done and since <= first <= done:
+            # What held before the oldest reading is deleted, so its minute is known better already.
+            first += timedelta(minutes=1)
+        return await self._condense(max(since, first), until)
+
+    async def _condense(self, since: datetime, until: datetime) -> int:
+        db = await self._db()
+        start = since.replace(second=0, microsecond=0)
+        until = until.replace(second=0, microsecond=0)
+        changed = 0
+        while start < until:
+            end = min(start + CONDENSED_AT_ONCE, until)
+            async with db.acquire() as one, one.transaction():
+                done = await one.execute(
+                    minutes.CONDENSE, start, end, [*minutes.FACTS, *minutes.DROPPED]
+                )
+                await one.execute(minutes.KEEP_FACTS, start, end, list(minutes.FACTS))
+            changed += int(done.split()[-1])
+            start = end
+        return changed
+
+    async def _missing(self, before: datetime) -> int:
+        """Return how many minutes before then are not condensed, after trying once more."""
+        db = await self._db()
+        kinds = [*minutes.FACTS, *minutes.DROPPED]
+        found = await db.fetchrow(minutes.MISSING, before, kinds)
+        if found["minutes"]:
+            try:
+                await self._condense(found["first"], found["last"] + timedelta(minutes=1))
+            except UNAVAILABLE as err:
+                _LOGGER.warning("The oldest readings could not be condensed: %s", err)
+            found = await db.fetchrow(minutes.MISSING, before, kinds)
+        return int(found["minutes"])
 
     async def add_energy(self, source: str, device: str, rows: Sequence[Interval]) -> int:
         """Store intervals once each; return how many were new or had been revised."""
@@ -756,23 +809,27 @@ class Store:
             event.detail,
         )
 
-    async def tidy(self, readings: timedelta, around: timedelta, minutes: timedelta | None) -> int:
+    async def tidy(self, readings: timedelta, around: timedelta, metered: timedelta | None) -> int:
         """Delete what is older than chosen, but first keep the readings around events.
 
-        Readings go by the full day. Minutes stay for ever where `minutes` is None.
+        Readings go by the full day, and only once they are condensed: returns how many minutes
+        are missing. SPAN's own minutes stay for ever where `metered` is None.
         """
         db = await self._db()
+        before = (datetime.now(UTC) - readings).replace(hour=0, minute=0, second=0, microsecond=0)
+        missing = await self._missing(before)
         async with db.acquire() as one, one.transaction():
             await one.execute(KEEP, around, list(DETAILED))
-            dropped = await one.fetch(
-                "SELECT drop_chunks('reading', older_than => now() - $1::interval)", readings
-            )
-            if minutes is not None:
+            if not missing:
+                await one.execute(
+                    "SELECT drop_chunks('reading', older_than => $1::timestamptz)", before
+                )
+            if metered is not None:
                 await one.execute(
                     "DELETE FROM energy WHERE seconds = 60 AND start < now() - $1::interval",
-                    minutes,
+                    metered,
                 )
-        return len(dropped)
+        return missing
 
     async def costs(
         self, start: datetime, end: datetime

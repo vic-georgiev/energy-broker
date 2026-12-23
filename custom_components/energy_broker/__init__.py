@@ -122,6 +122,7 @@ class Broker(DataUpdateCoordinator[Status]):
         self._taps: dict[str, PanelTap] = {}
         self._writing = asyncio.Lock()
         self._nas = False
+        self._oldest: float | None = None
         self._write_at = 0.0
         self._minute = 0.0
         self._synced: datetime | None = None
@@ -238,6 +239,7 @@ class Broker(DataUpdateCoordinator[Status]):
             try:
                 while (batch := self.buffer.oldest()) is not None:
                     await self.store.add_readings(known, batch)
+                    self._oldest = min(self._oldest or batch.at[0], batch.at[0])
                     self.buffer.written(batch)
                     known = list(self._known)
                 self._unsaved = Batch()
@@ -252,6 +254,19 @@ class Broker(DataUpdateCoordinator[Status]):
                     _LOGGER.warning("The NAS does not take readings; keeping them: %s", err)
                 self._nas = False
                 await self._saved_events.async_save([list(one) for one in self._events])
+
+    async def condense(self) -> None:
+        """Condense what was written. If it fails, the next run takes it along."""
+        oldest = self._oldest
+        try:
+            changed = await self.store.condense(
+                dt_util.utcnow(), dt_util.utc_from_timestamp(oldest) if oldest else None
+            )
+        except UNAVAILABLE as err:
+            _LOGGER.warning("The readings were not condensed, trying again next hour: %s", err)
+            return
+        self._oldest = None
+        _LOGGER.debug("Condensed minutes: %d new or revised", changed)
 
     def report(self) -> None:
         """Publish the state, and raise a notice when recording has stopped for a while."""
@@ -318,8 +333,11 @@ class Broker(DataUpdateCoordinator[Status]):
             now = time.time()
             # An event does not wait for the hour.
             if now >= self._write_at or (self._events and self._nas):
+                hourly = now >= self._write_at
                 await self.write()
                 self._write_at = next_write(now) if self._nas else now + MINUTE
+                if hourly and self._nas:
+                    await self.condense()
             if now - saved >= MINUTE:
                 await self.save()
                 saved = now
@@ -438,11 +456,13 @@ class Broker(DataUpdateCoordinator[Status]):
         if self._events:
             return 0
         minutes = self.settings[MINUTE_DAYS]
-        return await self.store.tidy(
+        missing = await self.store.tidy(
             timedelta(days=self.settings[READING_DAYS]),
             timedelta(minutes=self.settings[EVENT_MINUTES]),
             timedelta(days=minutes) if minutes else None,
         )
+        self._notice("minutes_missing", bool(missing), minutes=str(missing))
+        return 0
 
     async def keep_synced(self) -> None:
         """Copy the metered energy every hour, just after the readings."""

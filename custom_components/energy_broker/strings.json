@@ -124,6 +124,10 @@
     "plan_unclear": {
       "title": "SMUD names another rate plan",
       "description": "SMUD reports the plan {code}, which does not match the record, and it is not clear since when. Costs stay as they are. Enter the plan and its first day from your bill: Settings > Devices & services > Energy broker > the gear > Rate plan from a bill."
+    },
+    "minutes_missing": {
+      "title": "Old readings are not being deleted",
+      "description": "{minutes} minutes of the oldest readings are not condensed yet, so those readings are kept for now. The energy broker tries again every six hours. If this stays, look for \"condensed\" in the log; the database on the NAS keeps growing meanwhile."
     }
   },
   "options": {
