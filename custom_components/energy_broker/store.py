@@ -93,8 +93,9 @@ INSERT INTO energy AS old (series_id, start, seconds, wh_in, wh_out)
 SELECT $3::int, start, 3600, wh_in, wh_out FROM hours WHERE wh_in >= 0 AND wh_out >= 0
 """
 
-# Every circuit's hours. SPAN's minutes can lack a few, and its hours read up to 4% low,
-# but neither ever counts too much: the larger is right.
+# Every circuit's hours. SPAN names a circuit's minute by its end, and its hour by its start.
+# Its minutes can lack a few, and some of its hours leave out their first minutes, but
+# neither ever counts too much: the larger is right.
 CIRCUIT_SERIES = """
 INSERT INTO series AS old (source, device, quantity, name, spaces)
 SELECT 'house', device, 'circuit ' || array_to_string(spaces, '/'), name, spaces
@@ -107,12 +108,17 @@ WITH pair AS (
     SELECT cloud.id AS cloud, house.id AS house
     FROM series cloud JOIN series house USING (device, spaces)
     WHERE cloud.source = 'span_cloud' AND house.source = 'house'
+), metered AS (
+    SELECT series_id, seconds, wh_in, wh_out,
+        CASE seconds WHEN 60 THEN start - interval '1 minute' ELSE start END AS start
+    FROM energy
+    WHERE series_id IN (SELECT cloud FROM pair) AND seconds IN (60, 3600)
+      AND start >= $1::timestamptz
 ), totals AS (
     SELECT series_id, seconds, time_bucket('1 hour', start) AS start,
         sum(wh_in) AS wh_in, sum(coalesce(wh_out, 0)) AS wh_out
-    FROM energy
-    WHERE series_id IN (SELECT cloud FROM pair) AND seconds IN (60, 3600)
-      AND start >= $1::timestamptz AND start < date_trunc('hour', now())
+    FROM metered
+    WHERE start >= $1::timestamptz AND start < date_trunc('hour', now())
     GROUP BY 1, 2, 3
 )
 INSERT INTO energy AS old (series_id, start, seconds, wh_in, wh_out)
