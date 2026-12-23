@@ -59,6 +59,9 @@ SMUD's Critical Peak events are not known to the broker, so their extra price is
   `house` has the best hours.
 - `hourly`: the best hours with their rate period, cost and credit, one row per circuit. The
   place to start for any question about peak use.
+- The grid before SMUD's first hours: days without export are spread over their hours by the
+  house load (also kept as source `calculated`); other days are whole (`seconds` 86400), without
+  a cost, and not in `hourly`.
 - `event` and `event_reading`: what happened, and every reading around outages and overloads.
 - The last hour may still be waiting in Home Assistant. Reloading the integration writes it.
 - A circuit has the same `spaces` in every source.

@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS price (
     sell   real NOT NULL
 );
 
--- The best hours with their prices. For a circuit, `cost` is what its use would cost from
+-- The best hours with their prices; not the grid's days from before it had hours. For a circuit, `cost` is what its use would cost from
 -- the grid; for the grid itself, `cost` is the charge and `credit` what is paid for exports.
 CREATE OR REPLACE VIEW hourly AS
 SELECT start, device, quantity, name, period,
@@ -222,6 +222,38 @@ WHERE source = 'span_cloud' AND device = $2 AND quantity = 'grid' AND seconds = 
 GROUP BY hour
 """
 
+# Before its first hours, SMUD gives days. A day without export is spread over its hours as
+# the house used them, where all of those are known: the two agree within 2% on most days.
+SPREAD_DAYS = """
+WITH day AS (
+    SELECT start, wh_in FROM energy JOIN series ON id = series_id
+    WHERE source = 'opower' AND quantity = 'grid' AND seconds = 86400 AND wh_out = 0
+      AND start < (SELECT min(start) FROM energy JOIN series ON id = series_id
+                   WHERE source = 'opower' AND quantity = 'grid' AND seconds = 3600)
+), used AS (
+    SELECT day.start AS day, day.wh_in, load.start, load.wh_in AS wh,
+        count(*) OVER w AS hours, sum(load.wh_in) OVER w AS total
+    FROM day JOIN energy load ON load.start >= day.start
+        AND load.start < day.start + interval '24 hours'
+    WHERE load.series_id = $1 AND load.seconds = 3600
+    WINDOW w AS (PARTITION BY day.start)
+)
+INSERT INTO energy AS old (series_id, start, seconds, wh_in, wh_out)
+SELECT one.series, start, 3600, wh_in * wh / total, 0
+FROM used, LATERAL (VALUES ($2::int), ($3::int)) AS one (series)
+WHERE hours = 24 AND total > 0
+"""
+# The other days stay whole, and so have no price.
+WHOLE_DAYS = """
+INSERT INTO energy AS old (series_id, start, seconds, wh_in, wh_out)
+SELECT $1::int, day.start, 86400, day.wh_in, day.wh_out
+FROM energy day JOIN series ON id = day.series_id
+WHERE source = 'opower' AND quantity = 'grid' AND day.seconds = 86400
+  AND NOT EXISTS (
+    SELECT FROM energy hour WHERE hour.series_id = $1 AND hour.seconds = 3600
+      AND hour.start >= day.start AND hour.start < day.start + interval '24 hours')
+"""
+
 # How far SPAN's grid is from SMUD's over the last week SMUD has sent, in percent.
 DIFFERENCE = """
 WITH hours AS (
@@ -315,7 +347,10 @@ class Interval(NamedTuple):
 
 
 class Hour(NamedTuple):
-    """An hour's energy and the running totals at its end, into and out, in kWh or dollars."""
+    """An hour's energy and the running totals at its end, into and out, in kWh or dollars.
+
+    A whole day's, where only that is known.
+    """
 
     start: datetime
     into: float
@@ -453,13 +488,14 @@ class Store:
 
     async def refresh_hours(self) -> int:
         """Bring the best hours up to date; return how many were new or revised."""
-        main, rebuilt, solar, load, grid = await self.ids(
+        main, rebuilt, solar, load, grid, spread = await self.ids(
             (
                 Series("span_local", HOUSE, "main"),
                 Series("calculated", HOUSE, "main", "Main meter, rebuilt from the circuits"),
                 Series("house", "house", "solar", "Solar"),
                 Series("house", "house", "load", "House load"),
                 Series(*GRID),
+                Series("calculated", "SMUD", "grid", "SMUD's days, spread as the house used them"),
             )
         )
         db = await self._db()
@@ -489,6 +525,10 @@ class Store:
                 grid,
             ),
         ]
+        # The days before SMUD's hours do not change any more.
+        if not await self._has_hours(spread):
+            done.append(await db.execute(SPREAD_DAYS + REVISE, load, spread, grid))
+            done.append(await db.execute(WHOLE_DAYS + REVISE, grid))
         return sum(int(one.split()[-1]) for one in done)
 
     async def _has_hours(self, series: int) -> bool:
@@ -601,7 +641,7 @@ class Store:
                 SELECT series_id, start, wh_in::float8 / 1000 AS into,
                     coalesce(wh_out, 0)::float8 / 1000 AS back
                 FROM energy
-                WHERE seconds = 3600 AND series_id IN (
+                WHERE seconds IN (3600, 86400) AND series_id IN (
                     SELECT id FROM series WHERE source = 'house' AND id = coalesce($2, id))
                 UNION ALL
                 SELECT $3::int, start, wh_in::float8 / 1000 * buy,
