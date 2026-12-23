@@ -22,12 +22,12 @@ from homeassistant.util import slugify
 from homeassistant.util.unit_conversion import EnergyConverter
 
 from .power import names
-from .store import BATTERY_NAME, Hour, Series, Store
+from .store import BATTERY_NAME, BEGINNING, Hour, Series, Store
 
 DOMAIN = "energy_broker"
 RECENT = timedelta(days=3)
-BEGINNING = datetime(2000, 1, 1, tzinfo=dt_util.UTC)
-SAME_KWH = 0.001
+COST = "cost"
+SAME = 0.001
 
 
 def describe(series: Sequence[Series]) -> dict[tuple[Series, bool], tuple[str, str]]:
@@ -37,6 +37,12 @@ def describe(series: Sequence[Series]) -> dict[tuple[Series, bool], tuple[str, s
         if one.name == BATTERY_NAME:
             out[one, False] = ("battery_charged", "Battery charged")
             out[one, True] = ("battery_discharged", "Battery discharged")
+        elif one.quantity == "grid":
+            out[one, False] = ("grid_imported", "Grid imported")
+            out[one, True] = ("grid_exported", "Grid exported")
+        elif one.quantity == COST:
+            out[one, False] = ("grid_cost", "Grid cost")
+            out[one, True] = ("grid_credit", "Credit for energy sent to the grid")
         elif one.spaces:
             out[one, False] = (slugify(f"{one.device} {'_'.join(map(str, one.spaces))}"), name)
         else:
@@ -74,16 +80,14 @@ async def sync(hass: HomeAssistant, store: Store) -> int:
     sent = 0
     for number, one in series.items():
         everything: list[Hour] | None = None
+        money = one.quantity == COST
         for back in (False, True):
             if (one, back) not in statistics:
                 continue
             statistic, name = statistics[one, back]
             rows, has = recent.get(number, []), held.get(statistic, {})
             # A total that already differs where the recent hours begin: the past changed.
-            if (
-                not rows
-                or abs(has.get(rows[0].start.timestamp(), -1) - rows[0].total(back)) > SAME_KWH
-            ):
+            if not rows or abs(has.get(rows[0].start.timestamp(), -1) - rows[0].total(back)) > SAME:
                 if everything is None:
                     everything = (await store.hours(BEGINNING, number)).get(number, [])
                 rows = everything
@@ -91,7 +95,7 @@ async def sync(hass: HomeAssistant, store: Store) -> int:
             new = [
                 StatisticData(start=row.start, state=row.used(back), sum=row.total(back))
                 for row in rows
-                if abs(has.get(row.start.timestamp(), -1) - row.total(back)) > SAME_KWH
+                if abs(has.get(row.start.timestamp(), -1) - row.total(back)) > SAME
             ]
             if not new:
                 continue
@@ -103,8 +107,8 @@ async def sync(hass: HomeAssistant, store: Store) -> int:
                     name=name,
                     source=DOMAIN,
                     statistic_id=statistic,
-                    unit_class=EnergyConverter.UNIT_CLASS,
-                    unit_of_measurement=UnitOfEnergy.KILO_WATT_HOUR,
+                    unit_class=None if money else EnergyConverter.UNIT_CLASS,
+                    unit_of_measurement="USD" if money else UnitOfEnergy.KILO_WATT_HOUR,
                 ),
                 new,
             )

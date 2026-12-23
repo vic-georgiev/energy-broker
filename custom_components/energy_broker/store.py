@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping, Sequence
-from datetime import datetime, timedelta
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from datetime import UTC, datetime, timedelta
 from typing import Any, NamedTuple
 
 import asyncpg
 
 from .buffer import Batch
+from .events import DETAILED, Event
+from .rates import Rate
 
+BEGINNING = datetime(2000, 1, 1, tzinfo=UTC)
 # What a database that is away, restarting or refusing raises.
 UNAVAILABLE = (OSError, asyncpg.PostgresError, asyncpg.InterfaceError)
 
@@ -58,12 +61,59 @@ CREATE TABLE IF NOT EXISTS energy (
     tsdb.segmentby = 'series_id, seconds',
     tsdb.orderby = 'start'
 );
+
+-- Outages, grid services, overloads and silent panels.
+CREATE TABLE IF NOT EXISTS event (
+    at     timestamptz NOT NULL,
+    ended  timestamptz,            -- null while it lasts
+    kind   text        NOT NULL,   -- 'outage', 'grid_service', 'overload', 'panel_silent'
+    device text        NOT NULL,   -- who noticed: 'MAIN 40', 'Powerwall', or the circuit
+    detail text,
+    PRIMARY KEY (kind, device, at)
+);
+
+-- The readings around outages and overloads. These stay when `reading` is cleared.
+CREATE TABLE IF NOT EXISTS event_reading (
+    at        timestamptz      NOT NULL,
+    series_id integer          NOT NULL REFERENCES series,
+    value     double precision NOT NULL,
+    PRIMARY KEY (series_id, at)
+) WITH (
+    tsdb.hypertable,
+    tsdb.partition_column = 'at',
+    tsdb.chunk_interval = '1 month',
+    tsdb.segmentby = 'series_id',
+    tsdb.orderby = 'at'
+);
+
+-- What the grid charges and pays, in dollars per kWh, on the plan chosen in Home Assistant.
+CREATE TABLE IF NOT EXISTS price (
+    start  timestamptz PRIMARY KEY,
+    period text NOT NULL,          -- 'off_peak', 'mid_peak', 'peak'
+    buy    real NOT NULL,
+    sell   real NOT NULL
+);
+
+-- The best hours with their prices. For a circuit, `cost` is what its use would cost from
+-- the grid; for the grid itself, `cost` is the charge and `credit` what is paid for exports.
+CREATE OR REPLACE VIEW hourly AS
+SELECT start, device, quantity, name, period,
+    wh_in / 1000 AS kwh_in, wh_out / 1000 AS kwh_out,
+    wh_in / 1000 * buy AS cost, wh_out / 1000 * sell AS credit
+FROM energy JOIN series ON id = series_id JOIN price USING (start)
+WHERE source = 'house' AND seconds = 3600;
 """
 
 # What SPAN calls the battery's breaker, and the panel it is in.
 BATTERY_NAME = "Battery"
 HOUSE = "MAIN 40"
 LATE = timedelta(days=36)
+GRID = ("house", "house", "grid", "Grid")
+# The cost of the grid's energy is worked out from its hours, not stored: it has no id.
+COST_ID = 0
+# The other panel is fed by the main one, whose own electronics use this much (measured).
+FED = "MAIN 16"
+OWN_WH = 11.3
 
 # The main meter's hours, from its counters. An hour counts only when the panel was heard
 # within ten minutes before both its ends: after a silence the counter makes up for the
@@ -127,6 +177,83 @@ FROM totals JOIN pair ON cloud = series_id
 GROUP BY house, start
 """
 
+# The main meter where its readings are missing: what its circuits, the other panel and its
+# own electronics used. Within 29 Wh in 95% of the hours that have both.
+REBUILT = """
+WITH fed AS (
+    SELECT time_bucket('1 hour', start) AS start, coalesce(
+        sum(wh_in - coalesce(wh_out, 0)) FILTER (WHERE seconds = 3600),
+        sum(wh_in - coalesce(wh_out, 0)) FILTER (WHERE seconds = 60)) AS wh
+    FROM energy JOIN series ON id = series_id
+    WHERE source = 'span_cloud' AND device = $3 AND quantity = 'grid'
+      AND start >= $1::timestamptz AND start < date_trunc('hour', now())
+    GROUP BY 1
+), circuits AS (
+    SELECT start, sum(wh_in - coalesce(wh_out, 0)) AS wh
+    FROM energy JOIN series ON id = series_id
+    WHERE source = 'house' AND device = $2 AND spaces IS NOT NULL AND seconds = 3600
+      AND start >= $1::timestamptz
+    GROUP BY 1
+)
+INSERT INTO energy AS old (series_id, start, seconds, wh_in, wh_out)
+SELECT $5::int, start, 3600, circuits.wh + fed.wh + $4::float8, NULL
+FROM circuits JOIN fed USING (start)
+WHERE NOT EXISTS (
+    SELECT FROM energy known JOIN series ON id = known.series_id
+    WHERE source = 'span_local' AND device = $2 AND quantity = 'main'
+      AND known.seconds = 3600 AND known.start = circuits.start)
+"""
+
+# The grid is SMUD's meter, which the bill is made from; SPAN fills the days SMUD has not
+# sent yet.
+GRID_HOURS = """
+WITH sent AS (
+    SELECT start, wh_in, wh_out FROM energy JOIN series ON id = series_id
+    WHERE source = 'opower' AND quantity = 'grid' AND seconds = 3600
+)
+INSERT INTO energy AS old (series_id, start, seconds, wh_in, wh_out)
+SELECT $3::int, start, 3600, wh_in, wh_out FROM sent WHERE start >= $1::timestamptz
+UNION ALL
+SELECT $3::int, time_bucket('1 hour', start) AS hour, 3600, sum(wh_in), sum(coalesce(wh_out, 0))
+FROM energy JOIN series ON id = series_id
+WHERE source = 'span_cloud' AND device = $2 AND quantity = 'grid' AND seconds = 60
+  AND start >= (SELECT max(start) + interval '1 hour' FROM sent)
+  AND start < date_trunc('hour', now())
+GROUP BY hour
+"""
+
+# How far SPAN's grid is from SMUD's over the last week SMUD has sent, in percent.
+DIFFERENCE = """
+WITH hours AS (
+    SELECT time_bucket('1 hour', start) AS start,
+        sum(wh_in - coalesce(wh_out, 0)) FILTER (WHERE source = 'opower') AS smud,
+        sum(wh_in + coalesce(wh_out, 0)) FILTER (WHERE source = 'opower') AS flow,
+        coalesce(
+            sum(wh_in - coalesce(wh_out, 0)) FILTER (WHERE source = 'span_cloud' AND seconds = 60),
+            sum(wh_in - coalesce(wh_out, 0)) FILTER (WHERE source = 'span_cloud')) AS span
+    FROM energy JOIN series ON id = series_id
+    WHERE quantity = 'grid' AND seconds IN (60, 3600)
+      AND (source = 'opower' OR (source = 'span_cloud' AND device = $1))
+      AND start > now() - interval '14 days'
+    GROUP BY 1
+), week AS (
+    SELECT * FROM hours WHERE smud IS NOT NULL AND span IS NOT NULL
+    ORDER BY start DESC LIMIT 168
+)
+SELECT (100 * sum(span - smud) / nullif(sum(flow), 0))::float8 FROM week HAVING count(*) = 168
+"""
+
+# Keeps the readings around the beginning and the end of what needs them.
+KEEP = """
+INSERT INTO event_reading (at, series_id, value)
+SELECT reading.at, series_id, value
+FROM event CROSS JOIN LATERAL (VALUES (event.at), (ended)) AS edge (moment)
+JOIN reading ON reading.at BETWEEN moment - $1::interval AND moment + $1::interval
+WHERE kind = ANY($2::text[])
+  AND event.at > (SELECT min(at) FROM reading) - interval '30 days'
+ON CONFLICT DO NOTHING
+"""
+
 # Solar is what the main meter counts beyond the grid; the house uses what the battery does
 # not. The grid is SPAN's where it has it, otherwise the utility's.
 CALCULATED = """
@@ -134,7 +261,7 @@ WITH flow AS (
     SELECT source, device, quantity, name, start, wh_in - coalesce(wh_out, 0) AS wh
     FROM energy JOIN series ON id = series_id
     WHERE seconds = 3600 AND start >= $1::timestamptz AND (
-        (source = 'span_local' AND device = $2 AND quantity = 'main')
+        (source IN ('span_local', 'calculated') AND device = $2 AND quantity = 'main')
         OR (source = 'house' AND device = $2 AND name = $3)
         OR (source = 'opower' AND quantity = 'grid')
     )
@@ -148,7 +275,8 @@ WITH flow AS (
     GROUP BY 1, 2, 3, 5
 ), hours AS (
     SELECT start,
-        max(wh) FILTER (WHERE source = 'span_local') AS main,
+        coalesce(max(wh) FILTER (WHERE source = 'span_local'),
+                 max(wh) FILTER (WHERE source = 'calculated')) AS main,
         max(wh) FILTER (WHERE source = 'house') AS battery,
         coalesce(max(wh) FILTER (WHERE source = 'span_cloud'),
                  max(wh) FILTER (WHERE source = 'opower')) AS grid
@@ -187,7 +315,7 @@ class Interval(NamedTuple):
 
 
 class Hour(NamedTuple):
-    """An hour's energy and the running totals at its end, in kWh, into and out."""
+    """An hour's energy and the running totals at its end, into and out, in kWh or dollars."""
 
     start: datetime
     into: float
@@ -325,11 +453,13 @@ class Store:
 
     async def refresh_hours(self) -> int:
         """Bring the best hours up to date; return how many were new or revised."""
-        main, solar, load = await self.ids(
+        main, rebuilt, solar, load, grid = await self.ids(
             (
                 Series("span_local", HOUSE, "main"),
+                Series("calculated", HOUSE, "main", "Main meter, rebuilt from the circuits"),
                 Series("house", "house", "solar", "Solar"),
                 Series("house", "house", "load", "House load"),
+                Series(*GRID),
             )
         )
         db = await self._db()
@@ -347,17 +477,112 @@ class Store:
             await db.execute(MAIN_METER + REVISE, HOUSE, max(since, recent), main),
             await db.execute(CIRCUITS + REVISE, since),
             await db.execute(
+                REBUILT + REVISE, min(since, recent - LATE), HOUSE, FED, OWN_WH, rebuilt
+            ),
+            await db.execute(
                 CALCULATED + REVISE, min(since, recent - LATE), HOUSE, BATTERY_NAME, solar, load
+            ),
+            await db.execute(
+                GRID_HOURS + REVISE,
+                min(since, recent - LATE) if await self._has_hours(grid) else BEGINNING,
+                HOUSE,
+                grid,
             ),
         ]
         return sum(int(one.split()[-1]) for one in done)
 
+    async def _has_hours(self, series: int) -> bool:
+        found: bool = await (await self._db()).fetchval(
+            "SELECT EXISTS (SELECT FROM energy WHERE series_id = $1 AND seconds = 3600)", series
+        )
+        return found
+
+    async def difference(self) -> float | None:
+        """Return how far SPAN's grid is from SMUD's, in percent, over a week."""
+        found: float | None = await (await self._db()).fetchval(DIFFERENCE, HOUSE)
+        return found
+
+    async def set_prices(self, price: Callable[[datetime], Rate], since: datetime | None) -> int:
+        """Price every hour since then, or of the whole record; return how many changed."""
+        db = await self._db()
+        starts = await db.fetch(
+            """
+            SELECT generate_series(
+                coalesce($1, (SELECT min(start) FROM energy WHERE seconds = 3600)),
+                now(), interval '1 hour') AS start
+            """,
+            since,
+        )
+        rates = [(row["start"], price(row["start"])) for row in starts]
+        done = await db.execute(
+            """
+            INSERT INTO price AS old (start, period, buy, sell)
+            SELECT * FROM unnest($1::timestamptz[], $2::text[], $3::real[], $4::real[])
+            ON CONFLICT (start) DO UPDATE
+            SET period = excluded.period, buy = excluded.buy, sell = excluded.sell
+            WHERE (old.period, old.buy, old.sell)
+                IS DISTINCT FROM (excluded.period, excluded.buy, excluded.sell)
+            """,
+            [start for start, _ in rates],
+            [rate.period.value for _, rate in rates],
+            [rate.buy for _, rate in rates],
+            [rate.sell for _, rate in rates],
+        )
+        return int(done.split()[-1])
+
+    async def add_event(self, event: Event) -> None:
+        """Store what began or ended. One that already lasts does not begin again."""
+        db = await self._db()
+        if event.active is False:
+            await db.execute(
+                """
+                UPDATE event SET ended = greatest($3::timestamptz, at)
+                WHERE kind = $1 AND device = $2 AND ended IS NULL
+                """,
+                event.kind,
+                event.device,
+                event.at,
+            )
+            return
+        await db.execute(
+            """
+            INSERT INTO event (at, ended, kind, device, detail)
+            SELECT $1::timestamptz, $2::timestamptz, $3::text, $4::text, $5::text
+            WHERE NOT EXISTS (
+                SELECT FROM event WHERE kind = $3 AND device = $4 AND ended IS NULL)
+            ON CONFLICT DO NOTHING
+            """,
+            event.at,
+            None if event.active else event.at,
+            event.kind,
+            event.device,
+            event.detail,
+        )
+
+    async def tidy(self, readings: timedelta, around: timedelta, minutes: timedelta | None) -> int:
+        """Delete what is older than chosen, but first keep the readings around events.
+
+        Readings go by the full day. Minutes stay for ever where `minutes` is None.
+        """
+        db = await self._db()
+        async with db.acquire() as one, one.transaction():
+            await one.execute(KEEP, around, list(DETAILED))
+            dropped = await one.fetch(
+                "SELECT drop_chunks('reading', older_than => now() - $1::interval)", readings
+            )
+            if minutes is not None:
+                await one.execute(
+                    "DELETE FROM energy WHERE seconds = 60 AND start < now() - $1::interval",
+                    minutes,
+                )
+        return len(dropped)
+
     async def hour_series(self) -> dict[int, Series]:
-        """Return the series that have best hours, by id."""
+        """Return the series that have best hours, by id, and the grid's cost."""
         found = await (await self._db()).fetch(
             "SELECT * FROM series WHERE source = 'house' ORDER BY id"
         )
-        return {
+        return {COST_ID: Series("house", "house", "cost", "Grid cost")} | {
             row["id"]: Series(
                 row["source"],
                 row["device"],
@@ -372,19 +597,27 @@ class Store:
         """Return the best hours since then with their running totals, by series."""
         found = await (await self._db()).fetch(
             """
-            SELECT * FROM (
+            WITH hour AS (
                 SELECT series_id, start, wh_in::float8 / 1000 AS into,
-                    coalesce(wh_out, 0)::float8 / 1000 AS back,
-                    sum(wh_in::float8 / 1000) OVER w AS total_in,
-                    sum(coalesce(wh_out, 0)::float8 / 1000) OVER w AS total_out
+                    coalesce(wh_out, 0)::float8 / 1000 AS back
                 FROM energy
                 WHERE seconds = 3600 AND series_id IN (
                     SELECT id FROM series WHERE source = 'house' AND id = coalesce($2, id))
-                WINDOW w AS (PARTITION BY series_id ORDER BY start)
+                UNION ALL
+                SELECT $3::int, start, wh_in::float8 / 1000 * buy,
+                    coalesce(wh_out, 0)::float8 / 1000 * sell
+                FROM energy JOIN series ON id = series_id JOIN price USING (start)
+                WHERE seconds = 3600 AND source = 'house' AND quantity = 'grid'
+                  AND $3 = coalesce($2, $3)
+            )
+            SELECT * FROM (
+                SELECT *, sum("into") OVER w AS total_in, sum(back) OVER w AS total_out
+                FROM hour WINDOW w AS (PARTITION BY series_id ORDER BY start)
             ) AS every WHERE start >= $1 ORDER BY series_id, start
             """,
             since,
             series,
+            COST_ID,
         )
         out: dict[int, list[Hour]] = {}
         for number, *hour in found:

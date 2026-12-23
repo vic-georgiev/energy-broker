@@ -10,16 +10,18 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EVENT_HOMEASSISTANT_STOP, Platform
-from homeassistant.core import Event, HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, Event, HomeAssistant, callback
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.helpers.storage import Store as Saved
 from homeassistant.helpers.sun import is_up
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from . import power, span_cloud, statistics, utility
+from . import events, power, rates, span_cloud, statistics, utility
 from .buffer import Batch, Buffer
 from .journal import Journal
 from .span_local import PanelTap, coordinator, panel_entries
@@ -28,7 +30,7 @@ from .store import UNAVAILABLE, Series, Store
 _LOGGER = logging.getLogger(__name__)
 
 DOMAIN = "energy_broker"
-PLATFORMS = (Platform.BINARY_SENSOR, Platform.SENSOR)
+PLATFORMS = (Platform.BINARY_SENSOR, Platform.EVENT, Platform.SENSOR)
 
 # A day at the 35 readings a second measured on both panels: 55 MB, and only while the
 # NAS is away.
@@ -47,6 +49,20 @@ LONG_EVERY = 6
 # Main power changes every second or two, so a panel this quiet has stopped.
 SILENT_AFTER = 60
 NOTICE_AFTER = 600
+# SPAN and SMUD agree within 0.6% over any week so far.
+DISAGREE = 2.0
+
+# The settings, with what holds until they are changed.
+PLAN = "plan"
+READING_DAYS = "reading_days"
+EVENT_MINUTES = "event_minutes"
+MINUTE_DAYS = "minute_days"
+DEFAULTS: Mapping[str, Any] = {
+    PLAN: rates.DEFAULT_PLAN,
+    READING_DAYS: 7,
+    EVENT_MINUTES: 10,
+    MINUTE_DAYS: 0,
+}
 
 
 def next_write(now: float) -> float:
@@ -72,6 +88,9 @@ class Status:
     lost: int = 0
     synced: datetime | None = None
     power: Mapping[Series, int] = field(default_factory=dict)
+    rate: rates.Rate | None = None
+    rate_until: datetime | None = None
+    difference: float | None = None
 
     @property
     def recording(self) -> bool:
@@ -102,6 +121,12 @@ class Broker(DataUpdateCoordinator[Status]):
         self._minute = 0.0
         self._synced: datetime | None = None
         self._good = time.time()
+        self._difference: float | None = None
+        self.settings = {**DEFAULTS, **entry.options}
+        self._events: list[events.Event] = []
+        self._active: dict[tuple[str, str], bool] = {}
+        self._on_event: list[Callable[[events.Event], None]] = []
+        self._saved_events: Saved[list[list[Any]]] = Saved(hass, 1, f"{DOMAIN}.events")
 
     def _number(self, series: Series) -> int:
         number = self._known.setdefault(series, len(self._known))
@@ -133,6 +158,58 @@ class Broker(DataUpdateCoordinator[Status]):
             source = coordinator(entry)
             tap.watch(getattr(source.client, "adapter", None) if source else None)
 
+    @callback
+    def on_event(self, listener: Callable[[events.Event], None]) -> CALLBACK_TYPE:
+        """Call this for every event; return how to stop."""
+        self._on_event.append(listener)
+        return partial(self._on_event.remove, listener)
+
+    @callback
+    def happened(self, event: events.Event) -> None:
+        """Take an event, unless it only repeats what is known."""
+        if event.active is not None:
+            key = (event.kind, event.device)
+            before = self._active.get(key)
+            if before is event.active:
+                return
+            self._active[key] = event.active
+        self._events.append(event)
+        # The first word that nothing is wrong only closes what was open before a restart.
+        if event.active is not False or before:
+            for listener in self._on_event:
+                listener(event)
+
+    @callback
+    def overloaded(self, event: Event) -> None:
+        """Take an alert of the SPAN integration."""
+        if found := events.overload(event.data):
+            self.happened(found)
+
+    def watch(self) -> None:
+        """Look for events."""
+        for event in events.seen(self.hass):
+            self.happened(event)
+        now = time.time()
+        titles = {entry.entry_id: entry.title for entry in panel_entries(self.hass)}
+        for entry_id, tap in self._taps.items():
+            if tap.last:
+                silent = now - tap.last > SILENT_AFTER
+                since = dt_util.utc_from_timestamp(tap.last if silent else now)
+                self.happened(events.Event(since, events.PANEL_SILENT, titles[entry_id], silent))
+
+    async def restore_events(self) -> None:
+        """Take back the events the NAS did not get."""
+        for at, *rest in await self._saved_events.async_load() or []:
+            if when := dt_util.parse_datetime(str(at)):
+                self._events.append(events.Event(when, *rest))
+
+    async def _write_events(self) -> None:
+        """Send the events, each once. Readings may be cleared only after."""
+        while self._events:
+            await self.store.add_event(self._events[0])
+            self._events.pop(0)
+        await self._saved_events.async_save([])
+
     async def save(self) -> None:
         """Put the readings since the last time on Home Assistant's disk."""
         async with self._writing:
@@ -156,12 +233,15 @@ class Broker(DataUpdateCoordinator[Status]):
                     self.buffer.written(batch)
                     known = list(self._known)
                 self._unsaved = Batch()
+                if self._events:
+                    await self._write_events()
                 self._nas = True
                 await self.hass.async_add_executor_job(self._journal.clear)
             except UNAVAILABLE as err:
                 if self._nas:
                     _LOGGER.warning("The NAS does not take readings; keeping them: %s", err)
                 self._nas = False
+                await self._saved_events.async_save([list(one) for one in self._events])
 
     def report(self) -> None:
         """Publish the state, and raise a notice when recording has stopped for a while."""
@@ -187,31 +267,45 @@ class Broker(DataUpdateCoordinator[Status]):
             self.buffer.lost,
             self._synced,
             self._power,
+            rates.rate(self.settings[PLAN], hour := dt_util.utc_from_timestamp(now // HOUR * HOUR)),
+            rates.next_change(self.settings[PLAN], hour),
+            self._difference,
         )
         self.async_set_updated_data(status)
         if status.recording:
             self._good = now
-            ir.async_delete_issue(self.hass, DOMAIN, "not_recording")
-        elif now - self._good > NOTICE_AFTER:
-            ir.async_create_issue(
-                self.hass,
-                DOMAIN,
-                "not_recording",
-                is_fixable=False,
-                severity=ir.IssueSeverity.WARNING,
-                translation_key="not_recording",
-                translation_placeholders={
-                    "what": ", ".join((*(() if self._nas else ("NAS",)), *silent))
-                },
-            )
+        self._notice(
+            "not_recording",
+            now - self._good > NOTICE_AFTER,
+            what=", ".join((*(() if self._nas else ("NAS",)), *silent)),
+        )
+
+        self._notice("prices_out_of_date", dt_util.as_local(hour).date() > rates.KNOWN_UNTIL)
+
+    def _notice(self, name: str, wrong: bool, **details: str) -> None:
+        """Raise a notice, or take it back."""
+        if not wrong:
+            ir.async_delete_issue(self.hass, DOMAIN, name)
+            return
+        ir.async_create_issue(
+            self.hass,
+            DOMAIN,
+            name,
+            is_fixable=False,
+            severity=ir.IssueSeverity.WARNING,
+            translation_key=name,
+            translation_placeholders=details,
+        )
 
     async def record(self) -> None:
         """Listen, keep and write, for as long as Home Assistant runs."""
         saved = 0.0
         while True:
             self.listen()
+            self.watch()
             now = time.time()
-            if now >= self._write_at:
+            # An event does not wait for the hour.
+            if now >= self._write_at or (self._events and self._nas):
                 await self.write()
                 self._write_at = next_write(now) if self._nas else now + MINUTE
             if now - saved >= MINUTE:
@@ -250,10 +344,43 @@ class Broker(DataUpdateCoordinator[Status]):
                 await attempt("Utility meters", partial(utility.sync, self.hass, self.store))
             )
         done.append(await attempt("Hourly energy", self.store.refresh_hours))
+        done.append(
+            await attempt(
+                "Prices",
+                partial(
+                    self.store.set_prices,
+                    partial(rates.rate, self.settings[PLAN]),
+                    None if long else dt_util.utcnow().replace(minute=0, second=0, microsecond=0),
+                ),
+            )
+        )
         done.append(await attempt("Statistics", partial(statistics.sync, self.hass, self.store)))
+        if long:
+            done.append(await attempt("The comparison with SMUD", self._compare))
+            done.append(await attempt("Old readings", self._tidy))
         if all(done):
             self._synced = dt_util.utcnow()
         return all(done)
+
+    async def _compare(self) -> int:
+        self._difference = await self.store.difference()
+        self._notice(
+            "meters_disagree",
+            abs(self._difference or 0) > DISAGREE,
+            percent=f"{self._difference or 0:.1f}",
+        )
+        return 0
+
+    async def _tidy(self) -> int:
+        # The readings around an event can only be kept once the NAS knows of it.
+        if self._events:
+            return 0
+        minutes = self.settings[MINUTE_DAYS]
+        return await self.store.tidy(
+            timedelta(days=self.settings[READING_DAYS]),
+            timedelta(minutes=self.settings[EVENT_MINUTES]),
+            timedelta(days=minutes) if minutes else None,
+        )
 
     async def keep_synced(self) -> None:
         """Copy the metered energy every hour, just after the readings."""
@@ -280,9 +407,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: BrokerConfigEntry) -> bo
     """Start the broker. It starts without the NAS too, and keeps what it hears."""
     broker = entry.runtime_data = Broker(hass, entry, Store(entry.data))
     await hass.async_add_executor_job(broker.restore)
+    await broker.restore_events()
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     entry.async_create_background_task(hass, broker.record(), "energy_broker record")
     entry.async_create_background_task(hass, broker.keep_synced(), "energy_broker sync")
+    entry.async_on_unload(hass.bus.async_listen(events.OVERLOAD_EVENT, broker.overloaded))
     entry.async_on_unload(hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, broker.stop))
     return True
 
@@ -298,3 +427,4 @@ async def async_unload_entry(hass: HomeAssistant, entry: BrokerConfigEntry) -> b
 async def async_remove_entry(hass: HomeAssistant, _entry: BrokerConfigEntry) -> None:
     """Leave nothing behind on Home Assistant's disk."""
     await hass.async_add_executor_job(partial(journal_path(hass).unlink, missing_ok=True))
+    await Saved[list[list[Any]]](hass, 1, f"{DOMAIN}.events").async_remove()

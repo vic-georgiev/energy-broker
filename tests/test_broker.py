@@ -13,6 +13,7 @@ import pytest
 from homeassistant.config_entries import SOURCE_USER, ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
 from pytest_homeassistant.common import MockConfigEntry
 
@@ -26,6 +27,7 @@ from custom_components.energy_broker import (
     journal_path,
     next_write,
 )
+from custom_components.energy_broker.events import OUTAGE, OVERLOAD, PANEL_SILENT, Event
 from custom_components.energy_broker.store import Store
 
 from .panel import adapter, publish, runtime
@@ -39,11 +41,17 @@ class Database:
     def __init__(self) -> None:
         self.away = False
         self.values: list[float] = []
+        self.events: list[Event] = []
 
     async def add(self, _known: Any, batch: Any) -> None:
         if self.away:
             raise ConnectionRefusedError
         self.values += batch.value
+
+    async def add_event(self, event: Event) -> None:
+        if self.away:
+            raise ConnectionRefusedError
+        self.events.append(event)
 
 
 @pytest.fixture
@@ -51,6 +59,7 @@ def database() -> Iterator[Database]:
     found = Database()
     with (
         patch.object(Store, "add_readings", side_effect=found.add),
+        patch.object(Store, "add_event", side_effect=found.add_event),
         patch.object(Broker, "keep_synced"),
     ):
         yield found
@@ -78,6 +87,7 @@ async def broker(hass: HomeAssistant, database: Database) -> Broker:
 
 async def step(broker: Broker) -> None:
     broker.listen()
+    broker.watch()
     await broker.write()
     broker.report()
     await broker.hass.async_block_till_done()
@@ -247,3 +257,117 @@ async def test_power_by_the_minute(hass: HomeAssistant, broker: Broker, freezer:
     freezer.tick(SILENT_AFTER + 1)
     await step(broker)
     assert {hass.states.get(one.entity_id).state for one in circuits} == {"unavailable"}
+
+
+def grid_sensor(hass: HomeAssistant, broker: Broker) -> str:
+    """The SPAN integration's sensor that tells whether the panel is on the grid."""
+    return (
+        er.async_get(hass)
+        .async_get_or_create(
+            "sensor",
+            "span_panel",
+            "grid",
+            config_entry=broker.panel,
+            translation_key="dsm_grid_state",
+        )
+        .entity_id
+    )
+
+
+async def test_an_outage_is_kept_and_told_once(
+    hass: HomeAssistant, broker: Broker, database: Database
+) -> None:
+    sensor = grid_sensor(hass, broker)
+    hass.states.async_set(sensor, "dsm_on_grid")
+    await step(broker)
+    # Nothing was wrong, so nothing is told; the database closes what a restart left open.
+    assert {(one.kind, one.active) for one in database.events} == {
+        (OUTAGE, False),
+        (PANEL_SILENT, False),
+    }
+    assert hass.states.get("event.energy_broker_power_event").state == "unknown"
+    database.events.clear()
+    for state in ("dsm_off_grid", "unavailable", "dsm_off_grid", "dsm_on_grid"):
+        hass.states.async_set(sensor, state)
+        await step(broker)
+    assert [(one.kind, one.device, one.active) for one in database.events] == [
+        (OUTAGE, "MAIN 40", True),
+        (OUTAGE, "MAIN 40", False),
+    ]
+    told = hass.states.get("event.energy_broker_power_event").attributes
+    assert (told["event_type"], told["device"]) == ("outage_ended", "MAIN 40")
+
+
+async def test_events_wait_for_the_nas_through_a_restart(
+    hass: HomeAssistant, broker: Broker, database: Database
+) -> None:
+    await step(broker)
+    database.events.clear()
+    database.away = True
+    alert = {
+        "alert_name": "Pool",
+        "alert_type": "spike",
+        "current_a": 41.2,
+        "utilization_pct": 103,
+        "monitoring_rating_a": 40,
+    }
+    hass.bus.async_fire("span_panel_current_alert", alert | {"test": True})
+    hass.bus.async_fire("span_panel_current_alert", alert)
+    await step(broker)
+    assert database.events == []
+    after = Broker(hass, broker.config_entry, Store(SETTINGS))
+    await after.restore_events()
+    database.away = False
+    await after.write()
+    ((at, *rest),) = database.events
+    assert rest == [OVERLOAD, "Pool", None, "spike: 41.2 A, 103% of 40 A"]
+    assert abs(at.timestamp() - time.time()) < 60
+    again = Broker(hass, broker.config_entry, Store(SETTINGS))
+    await again.restore_events()
+    assert again._events == []
+    await broker.write()
+
+
+async def test_settings_form(hass: HomeAssistant, broker: Broker) -> None:
+    entry = broker.config_entry
+    form = await hass.config_entries.options.async_init(entry.entry_id)
+    chosen = {"plan": "low_use", "reading_days": 3.0, "event_minutes": 5.0, "minute_days": 30.0}
+    form = await hass.config_entries.options.async_configure(form["flow_id"], chosen)
+    assert form["errors"] == {"minute_days": "minutes_needed"}
+    form = await hass.config_entries.options.async_configure(
+        form["flow_id"], chosen | {"minute_days": 0.0}
+    )
+    assert form["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert entry.runtime_data is not broker
+    assert entry.runtime_data.settings == {
+        "plan": "low_use",
+        "reading_days": 3,
+        "event_minutes": 5,
+        "minute_days": 0,
+    }
+
+
+async def test_price_sensors(hass: HomeAssistant, broker: Broker, freezer: Any) -> None:
+    await hass.config.async_set_time_zone("America/Los_Angeles")
+    freezer.move_to("2026-12-23 01:30:00+00:00")
+    await step(broker)
+    assert hass.states.get("sensor.energy_broker_rate_period").state == "peak"
+    assert hass.states.get("sensor.energy_broker_electricity_price").state == "0.1776"
+    assert hass.states.get("sensor.energy_broker_export_price").state == "0.096"
+    assert (
+        hass.states.get("sensor.energy_broker_next_price_change").state
+        == "2026-12-23T04:00:00+00:00"
+    )
+
+
+async def test_nothing_is_cleared_while_an_event_waits(broker: Broker, database: Database) -> None:
+    await step(broker)
+    with patch.object(Store, "tidy", return_value=1) as tidy:
+        broker._events.append(database.events[0])
+        await broker._tidy()
+        tidy.assert_not_called()
+        broker._events.clear()
+        await broker._tidy()
+    readings, around, minutes = tidy.call_args.args
+    assert (readings.days, around.seconds, minutes) == (7, 600, None)

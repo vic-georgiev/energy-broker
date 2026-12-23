@@ -5,13 +5,14 @@ from __future__ import annotations
 from datetime import datetime
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
-from homeassistant.const import UnitOfPower
+from homeassistant.const import PERCENTAGE, UnitOfPower
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from . import BrokerConfigEntry
 from .entity import BrokerEntity
 from .power import names
+from .rates import Period
 from .store import Series
 
 
@@ -21,7 +22,18 @@ async def async_setup_entry(
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
     """Add the sensors."""
-    async_add_entities([Count(entry, "waiting"), Count(entry, "lost"), Synced(entry, "synced")])
+    async_add_entities(
+        [
+            Count(entry, "waiting"),
+            Count(entry, "lost"),
+            Synced(entry, "synced"),
+            Price(entry, "buy"),
+            Price(entry, "sell"),
+            RatePeriod(entry, "period"),
+            RateUntil(entry, "rate_until"),
+            Difference(entry, "difference"),
+        ]
+    )
     broker = entry.runtime_data
     known: set[Series] = set()
 
@@ -56,6 +68,60 @@ class Synced(BrokerEntity, SensorEntity):
     def native_value(self) -> datetime | None:
         """The time, once there is one."""
         return self.coordinator.data.synced
+
+
+class Price(BrokerEntity, SensorEntity):
+    """What a kWh costs now, or earns when sent to the grid."""
+
+    _attr_entity_category = None
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = "USD/kWh"
+    _attr_suggested_display_precision = 4
+
+    @property
+    def native_value(self) -> float | None:
+        """The price this sensor is named for."""
+        value: float | None = getattr(self.coordinator.data.rate, str(self.translation_key), None)
+        return value
+
+
+class RatePeriod(BrokerEntity, SensorEntity):
+    """Whether it is peak time."""
+
+    _attr_entity_category = None
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = [one.value for one in Period]
+
+    @property
+    def native_value(self) -> str | None:
+        """The period."""
+        rate = self.coordinator.data.rate
+        return rate.period.value if rate else None
+
+
+class RateUntil(BrokerEntity, SensorEntity):
+    """When the price changes next."""
+
+    _attr_entity_category = None
+    _attr_device_class = SensorDeviceClass.TIMESTAMP
+
+    @property
+    def native_value(self) -> datetime | None:
+        """The time."""
+        return self.coordinator.data.rate_until
+
+
+class Difference(BrokerEntity, SensorEntity):
+    """How far SPAN's grid energy is from SMUD's over the last week."""
+
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+    _attr_suggested_display_precision = 1
+
+    @property
+    def native_value(self) -> float | None:
+        """The difference."""
+        return self.coordinator.data.difference
 
 
 class Power(BrokerEntity, SensorEntity):

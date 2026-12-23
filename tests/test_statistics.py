@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from unittest.mock import patch
 
 import pytest
 from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.statistics import statistics_during_period
+from homeassistant.components.recorder.statistics import (
+    list_statistic_ids,
+    statistics_during_period,
+)
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
@@ -14,6 +18,7 @@ from custom_components.energy_broker import statistics
 from custom_components.energy_broker.store import Hour, Series
 
 POOL = Series("house", "MAIN 40", "circuit 30/32", "Pool", (30, 32))
+COST = Series("house", "house", "cost", "Grid cost")
 BATTERY = Series("house", "MAIN 40", "circuit 1/3", "Battery", (1, 3))
 
 
@@ -39,8 +44,14 @@ class Record:
         return out
 
 
+async def sync(hass: HomeAssistant, record: Record) -> int:
+    """Send the hours, and wait until the recorder has them all."""
+    sent = await statistics.sync(hass, record)
+    await hass.async_add_executor_job(get_instance(hass).block_till_done)
+    return sent
+
+
 async def held(hass: HomeAssistant, name: str) -> list[float]:
-    await get_instance(hass).async_block_till_done()
     rows = await get_instance(hass).async_add_executor_job(
         statistics_during_period,
         hass,
@@ -57,16 +68,28 @@ async def held(hass: HomeAssistant, name: str) -> list[float]:
 @pytest.mark.usefixtures("recorder_mock")
 async def test_sends_only_what_differs(hass: HomeAssistant) -> None:
     record = Record()
-    assert await statistics.sync(hass, record) == 3 * 240
+    assert await sync(hass, record) == 3 * 240
     assert (await held(hass, "main_40_30_32"))[-1] == 240
     assert (await held(hass, "battery_discharged"))[-1] == 60
-    assert await statistics.sync(hass, record) == 0
+    assert await sync(hass, record) == 0
     # The last hour is revised.
     record.used[1][-1] = 2.0
-    assert await statistics.sync(hass, record) == 1
+    assert await sync(hass, record) == 1
     assert (await held(hass, "main_40_30_32"))[-2:] == [239, 241]
     # An hour long past is revised: every total after it moves.
     record.used[1][9] = 3.0
-    assert await statistics.sync(hass, record) == 231
+    assert await sync(hass, record) == 231
     assert (await held(hass, "main_40_30_32"))[8:11] == [9, 12, 13]
-    assert await statistics.sync(hass, record) == 0
+    assert await sync(hass, record) == 0
+
+
+@pytest.mark.usefixtures("recorder_mock")
+async def test_cost_is_in_dollars(hass: HomeAssistant) -> None:
+    record = Record()
+    record.used = {0: [0.25] * 240}
+    with patch.object(record, "hour_series", return_value={0: COST}):
+        assert await sync(hass, record) == 2 * 240
+    assert (await held(hass, "grid_cost"))[-1] == 60
+    assert (await held(hass, "grid_credit"))[-1] == 30
+    found = await get_instance(hass).async_add_executor_job(list_statistic_ids, hass)
+    assert {one["statistics_unit_of_measurement"] for one in found} == {"USD"}
