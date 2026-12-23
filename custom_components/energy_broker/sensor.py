@@ -12,7 +12,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import BrokerConfigEntry
 from .entity import BrokerEntity
 from .power import names
-from .rates import Period
+from .rates import PLANS, Period
 from .store import Series
 
 
@@ -29,6 +29,7 @@ async def async_setup_entry(
             Synced(entry, "synced"),
             Price(entry, "buy"),
             Price(entry, "sell"),
+            RatePlan(entry, "plan"),
             RatePeriod(entry, "period"),
             RateUntil(entry, "rate_until"),
             Difference(entry, "difference"),
@@ -83,6 +84,25 @@ class Price(BrokerEntity, SensorEntity):
         """The price this sensor is named for."""
         value: float | None = getattr(self.coordinator.data.rate, str(self.translation_key), None)
         return value
+
+
+class RatePlan(BrokerEntity, SensorEntity):
+    """The plan that holds, since when, and what confirms it."""
+
+    _attr_device_class = SensorDeviceClass.ENUM
+    _attr_options = list(PLANS)
+
+    @property
+    def native_value(self) -> str | None:
+        """The plan."""
+        plan = self.coordinator.data.plan
+        return plan.name if plan else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, str] | None:
+        """Its first day and who confirmed it."""
+        plan = self.coordinator.data.plan
+        return {"since": plan.since.isoformat(), "confirmed": plan.confirmed} if plan else None
 
 
 class RatePeriod(BrokerEntity, SensorEntity):

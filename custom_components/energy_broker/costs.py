@@ -13,7 +13,6 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import config_validation as cv
 from homeassistant.loader import async_get_integration
 
-from . import utility
 from .power import names
 from .store import BATTERY_NAME, UNAVAILABLE, Series
 
@@ -49,23 +48,23 @@ async def send_costs(
         return
     start, end = msg["start"], msg["end"]
     try:
-        house, rows = await entries[0].runtime_data.store.costs(start, end, hass.config.time_zone)
+        house, gas, rows = await entries[0].runtime_data.store.costs(start, end)
     except UNAVAILABLE:
         connection.send_error(msg["id"], websocket_api.ERR_HOME_ASSISTANT_ERROR, "No database")
         return
     circuits: dict[Series, dict[str, Any]] = {}
-    for one, period, kwh, cost, extra in rows:
+    for one, period, kwh, cost, from_grid in rows:
         if one.name != BATTERY_NAME:
-            found = circuits.setdefault(one, {"kwh": 0.0, "extra": 0.0, "cost": {}})
+            found = circuits.setdefault(one, {"kwh": 0.0, "from_grid": 0.0, "cost": {}})
             found["kwh"] += kwh
-            found["extra"] += extra
+            found["from_grid"] += from_grid
             found["cost"][period] = cost
     called = names(circuits)
     connection.send_result(
         msg["id"],
         {
             "house": house,
-            "gas": await utility.gas(hass, start, end),
+            "gas": gas,
             "circuits": [{"name": called[one], **found} for one, found in circuits.items()],
         },
     )

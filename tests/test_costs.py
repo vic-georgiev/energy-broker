@@ -7,9 +7,6 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
-from homeassistant.components.recorder import get_instance
-from homeassistant.components.recorder.models import StatisticMeanType
-from homeassistant.components.recorder.statistics import async_add_external_statistics
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant
 from homeassistant.setup import async_setup_component
@@ -35,12 +32,16 @@ class Kept:
         if self.away:
             raise ConnectionRefusedError
         self.asked = asked
-        return {"load": 5.0}, [
-            (POOL, "off_peak", 2.0, 0.26, 0.0),
-            (POOL, "peak", 1.0, 0.18, 0.05),
-            (TWIN, "peak", 1.0, 0.18, 0.05),
-            (BATTERY, "off_peak", 9.0, 1.0, 0.0),
-        ]
+        return (
+            {"load": 5.0},
+            {"therms": 4.0},
+            [
+                (POOL, "off_peak", 2.0, 0.26, 0.0),
+                (POOL, "peak", 1.0, 0.18, 0.05),
+                (TWIN, "peak", 1.0, 0.18, 0.05),
+                (BATTERY, "off_peak", 9.0, 1.0, 0.0),
+            ],
+        )
 
 
 async def ask(hass: HomeAssistant, hass_ws_client: Any, store: Kept | None) -> Any:
@@ -62,46 +63,21 @@ async def ask(hass: HomeAssistant, hass_ws_client: Any, store: Kept | None) -> A
     return await client.receive_json()
 
 
-@pytest.mark.usefixtures("recorder_mock")
-async def test_circuits_by_period_and_gas(hass: HomeAssistant, hass_ws_client: Any) -> None:
-    start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=5)
-    for kind, step in (("consumption", 2.0), ("cost", 5.0)):
-        async_add_external_statistics(
-            hass,
-            {
-                "mean_type": StatisticMeanType.NONE,
-                "has_sum": True,
-                "name": kind,
-                "source": "opower",
-                "statistic_id": f"opower:pge_gas_123_energy_{kind}",
-                "unit_class": None,
-                "unit_of_measurement": None,
-            },
-            [
-                {"start": start + timedelta(hours=hour), "state": step, "sum": step * (hour + 1)}
-                for hour in range(4)
-            ],
-        )
-    await hass.async_add_executor_job(get_instance(hass).block_till_done)
+async def test_circuits_by_period(hass: HomeAssistant, hass_ws_client: Any) -> None:
     store = Kept()
     result = (await ask(hass, hass_ws_client, store))["result"]
     assert result["house"] == {"load": 5.0}
-    assert result["gas"] == {
-        "therms": 4.0,
-        "cost": 10.0,
-        "until": (start + timedelta(hours=3)).timestamp() * 1000,
-    }
+    assert result["gas"] == {"therms": 4.0}
     assert [one["name"] for one in result["circuits"]] == ["Pool (30/32)", "Pool (5)"]
     assert result["circuits"][0] | {"name": ""} == {
         "name": "",
         "kwh": 3.0,
-        "extra": 0.05,
+        "from_grid": 0.05,
         "cost": {"off_peak": 0.26, "peak": 0.18},
     }
-    assert store.asked[2] == hass.config.time_zone
+    assert len(store.asked) == 2
 
 
-@pytest.mark.usefixtures("recorder_mock")
 @pytest.mark.parametrize("store", [None, Kept(away=True)])
 async def test_says_when_there_is_nothing(
     hass: HomeAssistant, hass_ws_client: Any, store: Kept | None

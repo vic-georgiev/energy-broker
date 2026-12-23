@@ -31,6 +31,7 @@ class Kept:
         self.end = end
         self.rows: dict[str, list[Any]] = {}
         self.named: list[Any] = []
+        self.costs: list[Any] = []
 
     async def latest_energy(self, *_: Any) -> datetime | None:
         return self.end
@@ -41,6 +42,10 @@ class Kept:
     async def add_energy(self, _source: str, device: str, rows: list[Any]) -> int:
         self.rows.setdefault(device, []).extend(rows)
         return len(rows)
+
+    async def add_costs(self, *costs: Any) -> int:
+        self.costs.append(costs)
+        return len(costs[-1])
 
 
 @pytest.mark.parametrize(
@@ -97,7 +102,11 @@ async def test_continues_where_the_record_ends(
 @pytest.mark.usefixtures("recorder_mock")
 async def test_utilities_from_home_assistant_statistics(hass: HomeAssistant) -> None:
     start = dt_util.utcnow().replace(minute=0, second=0, microsecond=0) - timedelta(hours=5)
-    for kind, step in (("consumption", 2.0), ("return", 0.5)):
+    for kind, step in (
+        ("smud_elec_123_energy_consumption", 2.0),
+        ("smud_elec_123_energy_return", 0.5),
+        ("pge_gas_123_energy_cost", 5.0),
+    ):
         async_add_external_statistics(
             hass,
             {
@@ -105,9 +114,9 @@ async def test_utilities_from_home_assistant_statistics(hass: HomeAssistant) -> 
                 "has_sum": True,
                 "name": kind,
                 "source": "opower",
-                "statistic_id": f"opower:smud_elec_123_energy_{kind}",
-                "unit_class": "energy",
-                "unit_of_measurement": "kWh",
+                "statistic_id": f"opower:{kind}",
+                "unit_class": None if kind.endswith("cost") else "energy",
+                "unit_of_measurement": None if kind.endswith("cost") else "kWh",
             },
             [
                 {"start": start + timedelta(hours=hour), "state": step, "sum": step * (hour + 1)}
@@ -116,9 +125,12 @@ async def test_utilities_from_home_assistant_statistics(hass: HomeAssistant) -> 
         )
     await get_instance(hass).async_block_till_done()
     kept = Kept()
-    assert await utility.sync(hass, kept) == 3
+    assert await utility.sync(hass, kept) == 6
     assert kept.rows["PG&E"] == []
     assert [row[1:] for row in kept.rows["SMUD"]] == [
         (datetime.fromtimestamp(start.timestamp() + 3600 * hour, UTC), 3600, 2000.0, 500.0)
         for hour in (1, 2, 3)
     ]
+    ((*meter, costs),) = kept.costs
+    assert meter == ["opower", "PG&E", "gas"]
+    assert costs == [(start + timedelta(hours=hour), 5.0) for hour in (1, 2, 3)]

@@ -214,15 +214,15 @@ class EnergyBrokerCosts extends HTMLElement {
         const bar = parts
           .map(([key, , color]) => `<i style="width:${(100 * one.cost[key]) / sorted[0].total}%;background:var(${color})"></i>`)
           .join("");
-        const extra = one.extra >= 0.005 ? ` · ${this._dollars(one.extra)} more than at the lowest price` : "";
+        const grid = one.from_grid - one.total >= 0.005 ? ` · ${this._dollars(one.from_grid)} if all from the grid` : "";
         return `<div class="one" title="${said}"><div class="label"><span>${escape(one.name.trim())}</span>
           <b>${this._dollars(one.total)}</b></div><div class="bar" role="img" aria-label="${said}">${bar}</div>
-          <small>${this._number(one.kwh, 1)} kWh at ${this._number((100 * one.total) / one.kwh, 1)} ¢${extra}</small></div>`;
+          <small>${this._number(one.kwh, 1)} kWh at ${this._number((100 * one.total) / one.kwh, 1)} ¢${grid}</small></div>`;
       })
       .join("");
     const more =
       sorted.length > SHOWN ? `<button data-all="1">${this._all ? "Show fewer" : `Show all ${sorted.length}`}</button>` : "";
-    return `<h3>Each appliance, at the grid's price for the hour</h3><div class="legend">${legend}</div>${rows}${more}`;
+    return `<h3>Each appliance, with solar and battery counted</h3><div class="legend">${legend}</div>${rows}${more}`;
   }
 }
 

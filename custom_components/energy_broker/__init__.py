@@ -23,7 +23,7 @@ from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from . import costs, events, power, rates, span_cloud, statistics, utility
+from . import costs, events, plans, power, rates, span_cloud, statistics, utility
 from .buffer import Batch, Buffer
 from .journal import Journal
 from .span_local import PanelTap, coordinator, panel_entries
@@ -56,12 +56,13 @@ NOTICE_AFTER = 600
 DISAGREE = 2.0
 
 # The settings, with what holds until they are changed.
+# Before 0.5 the plan was a setting; what was chosen is where the record of plans begins.
 PLAN = "plan"
+SMUD = "SMUD"
 READING_DAYS = "reading_days"
 EVENT_MINUTES = "event_minutes"
 MINUTE_DAYS = "minute_days"
 DEFAULTS: Mapping[str, Any] = {
-    PLAN: rates.DEFAULT_PLAN,
     READING_DAYS: 7,
     EVENT_MINUTES: 10,
     MINUTE_DAYS: 0,
@@ -91,6 +92,7 @@ class Status:
     lost: int = 0
     synced: datetime | None = None
     power: Mapping[Series, int] = field(default_factory=dict)
+    plan: rates.Plan | None = None
     rate: rates.Rate | None = None
     rate_until: datetime | None = None
     difference: float | None = None
@@ -126,6 +128,9 @@ class Broker(DataUpdateCoordinator[Status]):
         self._good = time.time()
         self._difference: float | None = None
         self.settings = {**DEFAULTS, **entry.options}
+        self.plans: tuple[rates.Plan, ...] = ()
+        self._utility: Any = None
+        self._leave_utility: CALLBACK_TYPE | None = None
         self._events: list[events.Event] = []
         self._active: dict[tuple[str, str], bool] = {}
         self._on_event: list[Callable[[events.Event], None]] = []
@@ -238,6 +243,8 @@ class Broker(DataUpdateCoordinator[Status]):
                 self._unsaved = Batch()
                 if self._events:
                     await self._write_events()
+                if not self.plans:
+                    await self._load_plans()
                 self._nas = True
                 await self.hass.async_add_executor_job(self._journal.clear)
             except UNAVAILABLE as err:
@@ -263,6 +270,7 @@ class Broker(DataUpdateCoordinator[Status]):
             for entry_id, tap in self._taps.items()
             if now - tap.last > SILENT_AFTER
         )
+        hour = dt_util.utc_from_timestamp(now // HOUR * HOUR)
         status = Status(
             self._nas,
             silent,
@@ -270,8 +278,9 @@ class Broker(DataUpdateCoordinator[Status]):
             self.buffer.lost,
             self._synced,
             self._power,
-            rates.rate(self.settings[PLAN], hour := dt_util.utc_from_timestamp(now // HOUR * HOUR)),
-            rates.next_change(self.settings[PLAN], hour),
+            rates.plan_on(self.plans, dt_util.as_local(hour).date()) if self.plans else None,
+            rates.rate(self.plans, hour) if self.plans else None,
+            rates.next_change(self.plans, hour) if self.plans else None,
             self._difference,
         )
         self.async_set_updated_data(status)
@@ -351,19 +360,69 @@ class Broker(DataUpdateCoordinator[Status]):
             await attempt(
                 "Prices",
                 partial(
-                    self.store.set_prices,
-                    partial(rates.rate, self.settings[PLAN]),
+                    self._price,
                     None if long else dt_util.utcnow().replace(minute=0, second=0, microsecond=0),
                 ),
             )
         )
         done.append(await attempt("Statistics", partial(statistics.sync, self.hass, self.store)))
         if long:
+            self.follow_utility()
             done.append(await attempt("The comparison with SMUD", self._compare))
             done.append(await attempt("Old readings", self._tidy))
         if all(done):
             self._synced = dt_util.utcnow()
         return all(done)
+
+    async def _load_plans(self) -> None:
+        self.plans = await self.store.plans(SMUD, self.settings.get(PLAN, rates.DEFAULT_PLAN))
+
+    async def _price(self, since: datetime | None) -> int:
+        await self._load_plans()
+        changed = await self.store.set_prices(partial(rates.rate, self.plans), since)
+        return changed + await self.store.set_used_prices(since and since - timedelta(days=2))
+
+    async def change_plan(self, plan: rates.Plan) -> None:
+        """Record a plan the utility or a bill confirms, and price the hours since then anew."""
+        await self.store.add_plan(SMUD, plan)
+        await self._price(None)
+        self._notice("plan_unclear", False)
+
+    def follow_utility(self) -> None:
+        """Check the plan now and after each update of the Opower integration."""
+
+        @callback
+        def check() -> None:
+            if self.config_entry:
+                self.config_entry.async_create_background_task(
+                    self.hass, self.check_plan(), "energy_broker rate plan"
+                )
+
+        try:
+            found = plans.connection(self.hass)
+        except AttributeError as err:
+            _LOGGER.warning("The rate plan cannot be checked with SMUD: %r", err)
+            return
+        if found is None or found is self._utility:
+            return
+        if self._leave_utility:
+            self._leave_utility()
+        self._utility = found
+        self._leave_utility = found.async_add_listener(check)
+        check()
+
+    async def check_plan(self) -> None:
+        """Bring the record of plans in line with what the utility reports."""
+        try:
+            codes = await plans.reported(self._utility)
+            _LOGGER.debug("SMUD names a plan for %d days: %s", len(codes), codes[-1:])
+            verdict = plans.judge(self.plans, codes)
+            if verdict.plan:
+                await self.change_plan(verdict.plan)
+            if codes:
+                self._notice("plan_unclear", bool(verdict.unclear), code=verdict.unclear or "")
+        except Exception as err:  # noqa: BLE001 - another integration's connection; asked again later
+            _LOGGER.warning("The rate plan was not checked with SMUD: %r", err)
 
     async def _compare(self) -> int:
         self._difference = await self.store.difference()
@@ -399,6 +458,9 @@ class Broker(DataUpdateCoordinator[Status]):
 
     async def stop(self, _event: Event | None = None) -> None:
         """Stop listening and write what is left."""
+        if self._leave_utility:
+            self._leave_utility()
+            self._leave_utility = None
         for tap in self._taps.values():
             tap.stop()
         await self.save()

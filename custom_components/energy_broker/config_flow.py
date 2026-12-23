@@ -1,20 +1,23 @@
-"""Set-up: where the energy database is. Settings: the rate plan and how long data stays."""
+"""Set-up: where the energy database is. Settings: how long data stays, and the plan on a bill."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
+from datetime import date
 from typing import Any
 
 import asyncpg
 import probatio as vol
 from homeassistant.config_entries import (
     ConfigEntry,
+    ConfigEntryState,
     ConfigFlow,
     ConfigFlowResult,
     OptionsFlowWithReload,
 )
 from homeassistant.core import callback
 from homeassistant.helpers.selector import (
+    DateSelector,
     NumberSelector,
     NumberSelectorConfig,
     NumberSelectorMode,
@@ -25,9 +28,10 @@ from homeassistant.helpers.selector import (
     TextSelectorConfig,
     TextSelectorType,
 )
+from homeassistant.util import dt as dt_util
 
 from . import DEFAULTS, DOMAIN, EVENT_MINUTES, MINUTE_DAYS, PLAN, READING_DAYS
-from .rates import PLANS
+from .rates import PLANS, Plan
 from .store import UNAVAILABLE, Store
 
 FORM = vol.Schema(
@@ -53,14 +57,22 @@ def _number(least: int, most: int, unit: str, mode: NumberSelectorMode) -> Any:
 LEAST_MINUTE_DAYS = 60
 SETTINGS = vol.Schema(
     {
+        vol.Required(READING_DAYS): _number(1, 90, "days", NumberSelectorMode.SLIDER),
+        vol.Required(EVENT_MINUTES): _number(1, 60, "minutes", NumberSelectorMode.SLIDER),
+        vol.Required(MINUTE_DAYS): _number(0, 3650, "days", NumberSelectorMode.BOX),
+    }
+)
+
+
+SINCE = "since"
+BILL = vol.Schema(
+    {
         vol.Required(PLAN): SelectSelector(
             SelectSelectorConfig(
                 options=list(PLANS), mode=SelectSelectorMode.LIST, translation_key=PLAN
             )
         ),
-        vol.Required(READING_DAYS): _number(1, 90, "days", NumberSelectorMode.SLIDER),
-        vol.Required(EVENT_MINUTES): _number(1, 60, "minutes", NumberSelectorMode.SLIDER),
-        vol.Required(MINUTE_DAYS): _number(0, 3650, "days", NumberSelectorMode.BOX),
+        vol.Required(SINCE): DateSelector(),
     }
 )
 
@@ -121,9 +133,39 @@ class EnergyBrokerConfigFlow(ConfigFlow, domain=DOMAIN):
 
 
 class SettingsFlow(OptionsFlowWithReload):
-    """The rate plan, and how long data stays."""
+    """How long data stays, and the plan a bill shows."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Offer both."""
+        return self.async_show_menu(step_id="init", menu_options=["storage", "bill"])
+
+    async def async_step_bill(self, user_input: dict[str, Any] | None = None) -> ConfigFlowResult:
+        """Record the plan a bill shows."""
+        errors = {}
+        if user_input is not None:
+            since = date.fromisoformat(user_input[SINCE])
+            if since > dt_util.now().date():
+                errors[SINCE] = "future"
+            elif self.config_entry.state is not ConfigEntryState.LOADED:
+                errors["base"] = "cannot_connect"
+            else:
+                try:
+                    await self.config_entry.runtime_data.change_plan(
+                        Plan(since, user_input[PLAN], "bill")
+                    )
+                except UNAVAILABLE:
+                    errors["base"] = "cannot_connect"
+                else:
+                    return self.async_create_entry(data=dict(self.config_entry.options))
+        return self.async_show_form(
+            step_id="bill",
+            data_schema=self.add_suggested_values_to_schema(BILL, user_input or {}),
+            errors=errors,
+        )
+
+    async def async_step_storage(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
         """Show the settings and take the changes."""
         errors = {}
         if user_input is not None:
@@ -131,7 +173,7 @@ class SettingsFlow(OptionsFlowWithReload):
                 return self.async_create_entry(data=user_input)
             errors[MINUTE_DAYS] = "minutes_needed"
         return self.async_show_form(
-            step_id="init",
+            step_id="storage",
             data_schema=self.add_suggested_values_to_schema(
                 SETTINGS, user_input or {**DEFAULTS, **self.config_entry.options}
             ),

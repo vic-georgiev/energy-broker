@@ -53,6 +53,27 @@
       "sell": {
         "name": "Export price"
       },
+      "plan": {
+        "name": "Rate plan",
+        "state": {
+          "time_of_day": "Time of Day (5-8 p.m.)",
+          "critical_peak": "Time of Day with Critical Peak Pricing",
+          "low_use": "Time of Day (Low Use)"
+        },
+        "state_attributes": {
+          "since": {
+            "name": "Since"
+          },
+          "confirmed": {
+            "name": "Confirmed by",
+            "state": {
+              "utility": "SMUD",
+              "bill": "A bill",
+              "assumed": "Nothing yet"
+            }
+          }
+        }
+      },
       "period": {
         "name": "Rate period",
         "state": {
@@ -99,28 +120,51 @@
     "prices_out_of_date": {
       "title": "SMUD's prices need an update",
       "description": "The energy broker knows SMUD's prices up to the end of 2027. Costs still use those until it is updated."
+    },
+    "plan_unclear": {
+      "title": "SMUD names another rate plan",
+      "description": "SMUD reports the plan {code}, which does not match the record, and it is not clear since when. Costs stay as they are. Enter the plan and its first day from your bill: Settings > Devices & services > Energy broker > the gear > Rate plan from a bill."
     }
   },
   "options": {
     "step": {
       "init": {
-        "title": "Rate plan and storage",
+        "title": "Settings",
+        "menu_options": {
+          "storage": "How long data stays",
+          "bill": "Rate plan from a bill"
+        }
+      },
+      "storage": {
+        "title": "Storage",
         "data": {
-          "plan": "SMUD rate plan",
           "reading_days": "Keep second-by-second readings",
           "event_minutes": "Keep around outages and overloads",
           "minute_days": "Keep energy by the minute"
         },
         "data_description": {
-          "plan": "As named on your bill. A change also recalculates past costs.",
           "reading_days": "Older readings are deleted for good, a full day at a time. Live values do not depend on this.",
           "event_minutes": "Every reading this long before and after an outage or overload begins and ends is kept permanently.",
           "minute_days": "0 keeps it permanently; otherwise at least 60 days. Hourly energy, events and prices always stay."
         }
+      },
+      "bill": {
+        "title": "Rate plan from a bill",
+        "description": "Enter what a SMUD bill shows. Costs change only from the date you give; earlier ones stay as they are.",
+        "data": {
+          "plan": "SMUD rate plan",
+          "since": "First day on this plan"
+        },
+        "data_description": {
+          "plan": "As named on the bill.",
+          "since": "Where the bill gives none, the first day the bill covers."
+        }
       }
     },
     "error": {
-      "minutes_needed": "Enter 0 to keep it permanently, or at least 60 days."
+      "minutes_needed": "Enter 0 to keep it permanently, or at least 60 days.",
+      "future": "A bill cannot confirm a day that is still to come.",
+      "cannot_connect": "The database could not be reached or prepared."
     }
   },
   "selector": {

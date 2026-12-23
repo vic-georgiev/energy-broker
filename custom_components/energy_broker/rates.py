@@ -6,6 +6,7 @@ Critical Peak event SMUD adds the event price, which this does not know about.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from enum import StrEnum
 from functools import lru_cache
@@ -51,7 +52,17 @@ def _prices(since: date, winter: tuple[float, float], summer: tuple[float, float
     )
 
 
+class Plan(NamedTuple):
+    """A plan the house is on from a day on, and what says so: 'utility', 'bill' or 'assumed'."""
+
+    since: date
+    name: str
+    confirmed: str
+
+
 DEFAULT_PLAN = "time_of_day"
+# SMUD's rate categories.
+CODES = {"RT02": DEFAULT_PLAN, "RTC1": "critical_peak", "RTL1": "low_use"}
 PLANS = {
     DEFAULT_PLAN: (
         _prices(date(2025, 5, 1), (0.1248, 0.1724), (0.1505, 0.2077, 0.3655)),
@@ -97,8 +108,13 @@ def holidays(year: int) -> frozenset[date]:
     )
 
 
-def rate(plan: str, at: datetime) -> Rate:
-    """Return the prices that hold at a time."""
+def plan_on(plans: Sequence[Plan], day: date) -> Plan:
+    """Return the plan that holds on a day; before the first one, that one."""
+    return ([one for one in plans if one.since <= day] or [plans[0]])[-1]
+
+
+def rate(plans: Sequence[Plan], at: datetime) -> Rate:
+    """Return the prices that hold at a time, by plans from the oldest to the newest."""
     local = dt_util.as_local(at)
     day = local.date()
     summer = day.month in SUMMER
@@ -108,15 +124,16 @@ def rate(plan: str, at: datetime) -> Rate:
         period = Period.PEAK
     else:
         period = Period.MID_PEAK if summer else Period.OFF_PEAK
-    prices = [one for one in PLANS[plan] if one.since <= day] or PLANS[plan][:1]
+    every = PLANS[plan_on(plans, day).name]
+    prices = [one for one in every if one.since <= day] or every[:1]
     sell = [price for since, price in EXPORT if since <= day] or [0.0]
     return Rate(period, (prices[-1].summer if summer else prices[-1].winter)[period], sell[-1])
 
 
 @lru_cache(maxsize=2)
-def next_change(plan: str, hour: datetime) -> datetime:
+def next_change(plans: tuple[Plan, ...], hour: datetime) -> datetime:
     """Return when the prices after this full hour are different ones."""
-    now, later = rate(plan, hour), hour + HOUR
-    while rate(plan, later) == now:
+    now, later = rate(plans, hour), hour + HOUR
+    while rate(plans, later) == now:
         later += HOUR
     return later

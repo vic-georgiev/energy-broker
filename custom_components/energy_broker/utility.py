@@ -18,16 +18,12 @@ from homeassistant.components.recorder.statistics import (
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from .store import Interval, Store
+from .store import BEGINNING, WH_PER_THERM, Interval, Store
 
 SOURCE = "opower"
 HOUR = 3600
 DAY = 86_400
 CORRECTED = timedelta(days=35)
-
-# Home Assistant calls the gas figure CCF. PG&E's meter counts whole CCF, and what arrives
-# is that count times a factor near 1.07 that changes from month to month: therms.
-WH_PER_THERM = 29_307.1
 
 
 class Meter(NamedTuple):
@@ -38,6 +34,7 @@ class Meter(NamedTuple):
     into: str
     back: str | None
     wh_per_unit: float
+    cost: str | None = None
 
 
 METERS = (
@@ -48,11 +45,17 @@ METERS = (
         r"opower:smud_elec_\w+_energy_return",
         1000,
     ),
-    Meter("PG&E", "gas", r"opower:pge_gas_\w+_energy_consumption", None, WH_PER_THERM),
+    # PG&E changes its prices every month, so its own costs are kept: both tiers and the public
+    # purpose surcharge, without the city's tax.
+    Meter(
+        "PG&E",
+        "gas",
+        r"opower:pge_gas_\w+_energy_consumption",
+        None,
+        WH_PER_THERM,
+        r"opower:pge_gas_\w+_energy_cost",
+    ),
 )
-
-# PG&E's own prices: both tiers and the public purpose surcharge, without the city's tax.
-GAS_COST = r"opower:pge_gas_\w+_energy_cost"
 
 type Sums = Sequence[tuple[float, float]]
 
@@ -88,45 +91,33 @@ def intervals(meter: Meter, into: Sums, back: Sums) -> list[Interval]:
     ]
 
 
-def _gas(hass: HomeAssistant, start: datetime, end: datetime) -> dict[str, float | None]:
-    meter = METERS[1]
-    known = [one["statistic_id"] for one in list_statistic_ids(hass, statistic_type="sum")]
-    out: dict[str, float | None] = {"therms": None, "cost": None, "until": None}
-    for name, pattern in (("therms", meter.into), ("cost", GAS_COST)):
-        for one in known:
-            if re.fullmatch(pattern, one):
-                rows = statistics_during_period(hass, start, end, {one}, "hour", None, {"change"})
-                if found := rows.get(one):
-                    out[name] = sum(row["change"] or 0.0 for row in found)
-                    out["until"] = found[-1]["start"] * 1000
-    return out
-
-
-async def gas(hass: HomeAssistant, start: datetime, end: datetime) -> dict[str, float | None]:
-    """Return the gas used between two times, its cost, and the last day PG&E has sent, in ms."""
-    return await get_instance(hass).async_add_executor_job(_gas, hass, start, end)
-
-
-def _read(hass: HomeAssistant) -> list[tuple[Meter, Sums, Sums]]:
+def _read(hass: HomeAssistant) -> list[tuple[Meter, Sums, Sums, Sums]]:
     known = [one["statistic_id"] for one in list_statistic_ids(hass, statistic_type="sum")]
     since = dt_util.utcnow() - CORRECTED
 
-    def sums(pattern: str | None) -> Sums:
+    def sums(pattern: str | None, since: datetime = since) -> Sums:
         found = [one for one in known if pattern and re.fullmatch(pattern, one)]
         if len(found) != 1:
             return []
         rows = statistics_during_period(hass, since, None, {found[0]}, "hour", None, {"sum"})
         return [(row["start"], row["sum"] or 0.0) for row in rows.get(found[0], [])]
 
-    return [(meter, sums(meter.into), sums(meter.back)) for meter in METERS]
+    return [
+        (meter, sums(meter.into), sums(meter.back), sums(meter.cost, BEGINNING)) for meter in METERS
+    ]
 
 
 async def sync(hass: HomeAssistant, store: Store) -> int:
     """Bring the utilities up to date; return how many rows were new or revised."""
     found = await get_instance(hass).async_add_executor_job(_read, hass)
-    return sum(
-        [
-            await store.add_energy(SOURCE, meter.device, intervals(meter, into, back))
-            for meter, into, back in found
-        ]
-    )
+    changed = 0
+    for meter, into, back, cost in found:
+        changed += await store.add_energy(SOURCE, meter.device, intervals(meter, into, back))
+        if days := usage(cost):
+            changed += await store.add_costs(
+                SOURCE,
+                meter.device,
+                meter.quantity,
+                [(datetime.fromtimestamp(start, UTC), paid) for start, (_, paid) in days.items()],
+            )
+    return changed

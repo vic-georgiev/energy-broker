@@ -10,13 +10,17 @@ import asyncpg
 
 from .buffer import Batch
 from .events import DETAILED, Event
-from .rates import Rate
+from .mix import Flow, used_prices
+from .rates import Plan, Rate
 
 BEGINNING = datetime(2000, 1, 1, tzinfo=UTC)
 # What a database that is away, restarting or refusing raises.
 UNAVAILABLE = (OSError, asyncpg.PostgresError, asyncpg.InterfaceError)
 
 ROWS_AT_ONCE = 5000
+# Home Assistant calls the gas figure CCF. PG&E's meter counts whole CCF, and what arrives
+# is that count times a factor near 1.07 that changes from month to month: therms.
+WH_PER_THERM = 29_307.1
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS series (
@@ -86,20 +90,41 @@ CREATE TABLE IF NOT EXISTS event_reading (
     tsdb.orderby = 'at'
 );
 
--- What the grid charges and pays, in dollars per kWh, on the plan chosen in Home Assistant.
+-- Which rate plan held from which day on: one row for each change.
+CREATE TABLE IF NOT EXISTS rate_plan (
+    utility   text NOT NULL,       -- 'SMUD'
+    since     date NOT NULL,
+    plan      text NOT NULL,       -- 'time_of_day', 'critical_peak', 'low_use'
+    confirmed text NOT NULL,       -- by the 'utility', a 'bill', or only 'assumed'
+    PRIMARY KEY (utility, since)
+);
+
+-- What a utility itself says a day cost, in dollars, where its prices are not known here.
+CREATE TABLE IF NOT EXISTS utility_cost (
+    start     timestamptz NOT NULL,
+    series_id integer     NOT NULL REFERENCES series,
+    cost      real        NOT NULL,
+    PRIMARY KEY (series_id, start)
+);
+
+-- What the grid charges and pays, in dollars per kWh, on the plan that held. Costs are never
+-- stored: they are these times the energy.
 CREATE TABLE IF NOT EXISTS price (
     start  timestamptz PRIMARY KEY,
     period text NOT NULL,          -- 'off_peak', 'mid_peak', 'peak'
     buy    real NOT NULL,
     sell   real NOT NULL
 );
+-- What a kWh used in the house cost: grid, solar and battery together. Null where not known yet.
+ALTER TABLE price ADD COLUMN IF NOT EXISTS used real;
 
 -- The best hours with their prices; not the grid's days from before it had hours. For a circuit, `cost` is what its use would cost from
--- the grid; for the grid itself, `cost` is the charge and `credit` what is paid for exports.
+-- the grid and `paid` what it did cost, with solar and battery; for the grid itself, `cost` is the charge and `credit` what is paid for exports.
 CREATE OR REPLACE VIEW hourly AS
 SELECT start, device, quantity, name, period,
     wh_in / 1000 AS kwh_in, wh_out / 1000 AS kwh_out,
-    wh_in / 1000 * buy AS cost, wh_out / 1000 * sell AS credit
+    wh_in / 1000 * buy AS cost, wh_out / 1000 * sell AS credit,
+    wh_in / 1000 * coalesce(used, buy) AS paid
 FROM energy JOIN series ON id = series_id JOIN price USING (start)
 WHERE source = 'house' AND seconds = 3600;
 """
@@ -108,6 +133,7 @@ WHERE source = 'house' AND seconds = 3600;
 BATTERY_NAME = "Battery"
 HOUSE = "MAIN 40"
 LATE = timedelta(days=36)
+WARM_UP = timedelta(days=7)
 GRID = ("house", "house", "grid", "Grid")
 # The cost of the grid's energy is worked out from its hours, not stored: it has no id.
 COST_ID = 0
@@ -345,16 +371,33 @@ SELECT sum(load) AS load, sum(load * buy) AS load_cost,
     count(*) FILTER (WHERE seconds = 86400) AS unpriced_days
 FROM hour LEFT JOIN price ON price.start = hour.start AND seconds = 3600
 """
-# Each circuit by rate period; `extra` is what the hours above the day's lowest price added.
+GAS = """
+SELECT sum(wh_in::float8) / $3 AS therms, sum(cost::float8) AS cost,
+    extract(epoch FROM max(start))::float8 * 1000 AS until
+FROM energy JOIN series ON id = series_id LEFT JOIN utility_cost USING (series_id, start)
+WHERE source = 'opower' AND quantity = 'gas' AND start >= $1 AND start < $2
+"""
+FLOWS = """
+SELECT start, buy,
+    max(wh_in) FILTER (WHERE quantity = 'grid') / 1000 AS bought,
+    max(wh_out) FILTER (WHERE quantity = 'grid') / 1000 AS sold,
+    max(wh_in) FILTER (WHERE quantity = 'solar') / 1000 AS solar,
+    max(wh_in) FILTER (WHERE name = $2) / 1000 AS charged,
+    max(wh_out) FILTER (WHERE name = $2) / 1000 AS discharged
+FROM energy JOIN series ON id = series_id JOIN price USING (start)
+WHERE source = 'house' AND seconds = 3600 AND start >= $1
+  AND (quantity IN ('grid', 'solar') OR name = $2)
+GROUP BY start, buy
+ORDER BY start
+"""
+# Each circuit by rate period: what it cost, and what it would have cost from the grid alone.
 CIRCUIT_COSTS = """
-WITH priced AS (
-    SELECT *, buy - min(buy) OVER (PARTITION BY (start AT TIME ZONE $3)::date) AS above
-    FROM price WHERE start >= $1 AND start < $2
-)
 SELECT device, quantity, name, spaces, period, sum(wh_in::float8) / 1000 AS kwh,
-    sum(wh_in::float8 * buy) / 1000 AS cost, sum(wh_in::float8 * above) / 1000 AS extra
-FROM energy JOIN series ON id = series_id JOIN priced USING (start)
+    sum(wh_in::float8 * coalesce(used, buy)) / 1000 AS cost,
+    sum(wh_in::float8 * buy) / 1000 AS from_grid
+FROM energy JOIN series ON id = series_id JOIN price USING (start)
 WHERE source = 'house' AND seconds = 3600 AND spaces IS NOT NULL
+  AND start >= $1 AND start < $2
 GROUP BY id, period
 ORDER BY id
 """
@@ -581,6 +624,58 @@ class Store:
         found: float | None = await (await self._db()).fetchval(DIFFERENCE, HOUSE)
         return found
 
+    async def add_costs(
+        self, source: str, device: str, quantity: str, costs: Sequence[tuple[datetime, float]]
+    ) -> int:
+        """Store what the utility says its days cost; return how many were new or revised."""
+        db = await self._db()
+        done = await db.execute(
+            """
+            INSERT INTO utility_cost AS old (series_id, start, cost)
+            SELECT id, day.start, day.cost
+            FROM series, unnest($4::timestamptz[], $5::real[]) AS day (start, cost)
+            WHERE source = $1 AND device = $2 AND quantity = $3
+            ON CONFLICT (series_id, start) DO UPDATE SET cost = excluded.cost
+            WHERE old.cost IS DISTINCT FROM excluded.cost
+            """,
+            source,
+            device,
+            quantity,
+            [start for start, _ in costs],
+            [cost for _, cost in costs],
+        )
+        return int(done.split()[-1])
+
+    async def plans(self, utility: str, assumed: str) -> tuple[Plan, ...]:
+        """Return a utility's plans from the oldest to the newest; the first is assumed."""
+        db = await self._db()
+        await db.execute(
+            """
+            INSERT INTO rate_plan SELECT $1::text, $2::date, $3::text, 'assumed'
+            WHERE NOT EXISTS (SELECT FROM rate_plan WHERE utility = $1)
+            """,
+            utility,
+            BEGINNING.date(),
+            assumed,
+        )
+        rows = await db.fetch(
+            "SELECT since, plan, confirmed FROM rate_plan WHERE utility = $1 ORDER BY since",
+            utility,
+        )
+        return tuple(Plan(*row) for row in rows)
+
+    async def add_plan(self, utility: str, plan: Plan) -> None:
+        """Record the plan that holds from a day on."""
+        await (await self._db()).execute(
+            """
+            INSERT INTO rate_plan (utility, since, plan, confirmed) VALUES ($1, $2, $3, $4)
+            ON CONFLICT (utility, since)
+            DO UPDATE SET plan = excluded.plan, confirmed = excluded.confirmed
+            """,
+            utility,
+            *plan,
+        )
+
     async def set_prices(self, price: Callable[[datetime], Rate], since: datetime | None) -> int:
         """Price every hour since then, or of the whole record; return how many changed."""
         db = await self._db()
@@ -606,6 +701,29 @@ class Store:
             [rate.period.value for _, rate in rates],
             [rate.buy for _, rate in rates],
             [rate.sell for _, rate in rates],
+        )
+        return int(done.split()[-1])
+
+    async def set_used_prices(self, since: datetime | None) -> int:
+        """Work out what the used energy cost since then, or always; return how many changed."""
+        db = await self._db()
+        # The battery's content turns over in a day or two, so a week before is enough to know it.
+        begin = since - WARM_UP if since else BEGINNING
+        found = [
+            (start, price)
+            for start, price in used_prices(
+                Flow(*row) for row in await db.fetch(FLOWS, begin, BATTERY_NAME)
+            )
+            if since is None or start >= since
+        ]
+        done = await db.execute(
+            """
+            UPDATE price SET used = hour.used
+            FROM unnest($1::timestamptz[], $2::real[]) AS hour (start, used)
+            WHERE price.start = hour.start AND price.used IS DISTINCT FROM hour.used
+            """,
+            [start for start, _ in found],
+            [price for _, price in found],
         )
         return int(done.split()[-1])
 
@@ -657,22 +775,31 @@ class Store:
         return len(dropped)
 
     async def costs(
-        self, start: datetime, end: datetime, zone: str
-    ) -> tuple[dict[str, float | None], list[tuple[Series, str, float, float, float]]]:
-        """Return the house's energy and money between two times, and each circuit's by period."""
+        self, start: datetime, end: datetime
+    ) -> tuple[
+        dict[str, float | None],
+        dict[str, float | None],
+        list[tuple[Series, str, float, float, float]],
+    ]:
+        """Return the house's energy and money between two times, the gas, and the circuits'."""
         db = await self._db()
         house = await db.fetchrow(HOUSE_COSTS, start, end, BATTERY_NAME)
-        rows = await db.fetch(CIRCUIT_COSTS, start, end, zone)
-        return dict(house), [
-            (
-                Series("house", device, quantity, name, tuple(spaces)),
-                period,
-                kwh,
-                cost,
-                extra,
-            )
-            for device, quantity, name, spaces, period, kwh, cost, extra in rows
-        ]
+        gas = await db.fetchrow(GAS, start, end, WH_PER_THERM)
+        rows = await db.fetch(CIRCUIT_COSTS, start, end)
+        return (
+            dict(house),
+            dict(gas),
+            [
+                (
+                    Series("house", device, quantity, name, tuple(spaces)),
+                    period,
+                    kwh,
+                    cost,
+                    extra,
+                )
+                for device, quantity, name, spaces, period, kwh, cost, extra in rows
+            ],
+        )
 
     async def hour_series(self) -> dict[int, Series]:
         """Return the series that have best hours, by id, and the grid's cost."""

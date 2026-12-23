@@ -26,8 +26,9 @@ Home Assistant gets:
   taxes are not in them.
 - **A card for dashboards,** `custom:energy-broker-costs`: what electricity and gas cost by day,
   month or year, what solar and battery save, and every appliance's cost by rate period. Solar
-  sent to the grid saves only what it is paid. Appliances are priced as if the grid supplied
-  them. Gas costs are PG&E's own.
+  sent to the grid saves only what it is paid. Appliances cost what the hour's mix cost: the grid
+  at its price, solar nothing, and the battery what charging it cost, losses included. Gas costs
+  are PG&E's own.
 - **Power events:** `event.energy_broker_power_event` tells of outages, grid services, overloads
   and panels that fall silent. Overloads need the SPAN integration's current monitoring to be
   on and to send its alerts to the event bus.
@@ -44,16 +45,36 @@ the database, and `timescaledb` must be enabled in it.
 
 ## Settings
 
-The gear beside **Energy broker** under **Devices & services** opens them.
+The gear beside **Energy broker** under **Devices & services** opens them. **How long data stays:**
 
 | Setting | Meaning | At first |
 |---|---|---|
-| SMUD rate plan | Time of Day (5-8 p.m.), with Critical Peak Pricing, or Low Use | Time of Day |
 | Keep second-by-second readings | 1 to 90 days; older days are deleted for good | 7 days |
 | Keep around outages and overloads | Every reading this long around their beginning and end stays | 10 minutes |
 | Keep energy by the minute | 0 for ever, or at least 60 days | 0 |
 
-Hourly energy, events and prices always stay. Prices are in the code, up to the end of 2027.
+Hourly energy, events and prices always stay.
+
+## Rate plans
+
+The database keeps which plan held from which day on. A change needs SMUD's word:
+
+- **From SMUD:** where its daily costs name the plan (`RT02`, `RTC1`, `RTL1`), a change is recorded
+  by itself, from its first day. If the plan is unknown, or its first day is, a notice says so and
+  nothing changes.
+- **From a bill:** the gear, then **Rate plan from a bill**.
+
+Earlier costs are not touched. `sensor.energy_broker_rate_plan` shows the plan, since when, and what
+confirmed it; `assumed` means nothing has yet.
+
+Costs are not stored: they are the hourly energy times the hourly price. To compare another plan, do
+the same with its prices. Two exceptions: Home Assistant's Energy dashboard needs the grid's cost as
+a statistic, and PG&E's own daily gas costs are kept, because its prices change every month.
+
+`price` also holds `used`: what a kWh used in the house cost with solar and battery counted. It is
+kept because the battery's part depends on the hours before.
+
+SMUD's prices are in the code, up to the end of 2027.
 SMUD's Critical Peak events are not known to the broker, so their extra price is not counted.
 
 ## Reading the data
@@ -66,6 +87,8 @@ SMUD's Critical Peak events are not known to the broker, so their extra price is
 - The grid before SMUD's first hours: days without export are spread over their hours by the
   house load (also kept as source `calculated`); other days are whole (`seconds` 86400), without
   a cost, and not in `hourly`.
+- `rate_plan`, `price` and `utility_cost`: the plans, the hourly prices that follow from them, and
+  PG&E's daily gas costs.
 - `event` and `event_reading`: what happened, and every reading around outages and overloads.
 - The last hour may still be waiting in Home Assistant. Reloading the integration writes it.
 - A circuit has the same `spaces` in every source.

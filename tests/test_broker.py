@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import sys
 import time
 from collections.abc import Iterator
+from datetime import date, datetime
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import patch
@@ -15,6 +17,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers import issue_registry as ir
+from homeassistant.util import dt as dt_util
 from pytest_homeassistant.common import MockConfigEntry
 
 from custom_components.energy_broker import (
@@ -28,6 +31,7 @@ from custom_components.energy_broker import (
     next_write,
 )
 from custom_components.energy_broker.events import OUTAGE, OVERLOAD, PANEL_SILENT, Event
+from custom_components.energy_broker.rates import Plan
 from custom_components.energy_broker.store import Store
 
 from .panel import adapter, publish, runtime
@@ -42,6 +46,7 @@ class Database:
         self.away = False
         self.values: list[float] = []
         self.events: list[Event] = []
+        self.kept = (Plan(date(2000, 1, 1), "time_of_day", "assumed"),)
 
     async def add(self, _known: Any, batch: Any) -> None:
         if self.away:
@@ -53,6 +58,16 @@ class Database:
             raise ConnectionRefusedError
         self.events.append(event)
 
+    async def plans(self, *_: Any) -> tuple[Plan, ...]:
+        if self.away:
+            raise ConnectionRefusedError
+        return self.kept
+
+    async def add_plan(self, _utility: str, plan: Plan) -> None:
+        if self.away:
+            raise ConnectionRefusedError
+        self.kept = (*self.kept, plan)
+
 
 @pytest.fixture
 def database() -> Iterator[Database]:
@@ -60,6 +75,10 @@ def database() -> Iterator[Database]:
     with (
         patch.object(Store, "add_readings", side_effect=found.add),
         patch.object(Store, "add_event", side_effect=found.add_event),
+        patch.object(Store, "plans", side_effect=found.plans),
+        patch.object(Store, "add_plan", side_effect=found.add_plan),
+        patch.object(Store, "set_prices", return_value=0),
+        patch.object(Store, "set_used_prices", return_value=0),
         patch.object(Broker, "keep_synced"),
     ):
         yield found
@@ -328,10 +347,17 @@ async def test_events_wait_for_the_nas_through_a_restart(
     await broker.write()
 
 
+async def open_settings(hass: HomeAssistant, broker: Broker, step: str) -> Any:
+    form = await hass.config_entries.options.async_init(broker.config_entry.entry_id)
+    return await hass.config_entries.options.async_configure(
+        form["flow_id"], {"next_step_id": step}
+    )
+
+
 async def test_settings_form(hass: HomeAssistant, broker: Broker) -> None:
     entry = broker.config_entry
-    form = await hass.config_entries.options.async_init(entry.entry_id)
-    chosen = {"plan": "low_use", "reading_days": 3.0, "event_minutes": 5.0, "minute_days": 30.0}
+    form = await open_settings(hass, broker, "storage")
+    chosen = {"reading_days": 3.0, "event_minutes": 5.0, "minute_days": 30.0}
     form = await hass.config_entries.options.async_configure(form["flow_id"], chosen)
     assert form["errors"] == {"minute_days": "minutes_needed"}
     form = await hass.config_entries.options.async_configure(
@@ -341,17 +367,114 @@ async def test_settings_form(hass: HomeAssistant, broker: Broker) -> None:
     await hass.async_block_till_done()
     assert entry.runtime_data is not broker
     assert entry.runtime_data.settings == {
-        "plan": "low_use",
         "reading_days": 3,
         "event_minutes": 5,
         "minute_days": 0,
     }
 
 
+async def test_a_bill_confirms_a_plan(
+    hass: HomeAssistant, broker: Broker, database: Database
+) -> None:
+    await step(broker)
+    form = await open_settings(hass, broker, "bill")
+
+    async def enter(since: str) -> Any:
+        return await hass.config_entries.options.async_configure(
+            form["flow_id"], {"plan": "low_use", "since": since}
+        )
+
+    assert (await enter("2099-01-01"))["errors"] == {"since": "future"}
+    database.away = True
+    assert (await enter("2026-10-30"))["errors"] == {"base": "cannot_connect"}
+    database.away = False
+    assert (await enter("2026-10-30"))["type"] is FlowResultType.CREATE_ENTRY
+    await hass.async_block_till_done()
+    assert broker.config_entry.runtime_data is broker  # nothing to reload for
+    assert broker.plans == database.kept
+    assert database.kept[-1] == Plan(date(2026, 10, 30), "low_use", "bill")
+
+
+class Utility:
+    """The Opower integration's connection, for an electric and a gas account."""
+
+    def __init__(self, *codes: tuple[int, str | None]) -> None:
+        self.codes = codes
+        self.listeners: list[Any] = []
+        self.api = SimpleNamespace(
+            utility=SimpleNamespace(subdomain=lambda: "smud"),
+            async_get_accounts=self.accounts,
+            async_get_cost_reads=self.reads,
+        )
+
+    def async_add_listener(self, listener: Any) -> Any:
+        self.listeners.append(listener)
+        return lambda: self.listeners.remove(listener)
+
+    async def accounts(self) -> list[Any]:
+        return [SimpleNamespace(meter_type=SimpleNamespace(name=one)) for one in ("GAS", "ELEC")]
+
+    async def reads(self, account: Any, *_: Any) -> list[Any]:
+        assert account.meter_type.name == "ELEC"
+        return [
+            SimpleNamespace(
+                start_time=datetime(2026, 12, day, 12, tzinfo=dt_util.UTC),
+                read_components=[SimpleNamespace(day_part=part)],
+            )
+            for day, part in self.codes
+        ]
+
+
+@pytest.mark.parametrize(
+    ("codes", "added", "notice"),
+    [
+        ([(1, "ON_PEAK+RT02/TOD")], Plan(date(2026, 12, 1), "time_of_day", "utility"), False),
+        (
+            [(1, "OFF_PEAK+RT02/TOD"), (2, "OFF_PEAK+RTL1/TOD"), (3, "ON_PEAK+RTL1/TOD")],
+            Plan(date(2026, 12, 2), "low_use", "utility"),
+            False,
+        ),
+        ([(1, "ON_PEAK+RTL1/TOD")], None, True),  # another plan, but since when?
+        ([(1, "ON_PEAK+RT02/TOD"), (2, "ON_PEAK+RT99/TOD")], None, True),
+        ([(1, None), (2, "ON_PEAK")], None, False),
+    ],
+)
+async def test_the_utility_confirms_the_plan(
+    hass: HomeAssistant,
+    broker: Broker,
+    database: Database,
+    monkeypatch: pytest.MonkeyPatch,
+    codes: list[tuple[int, str | None]],
+    added: Plan | None,
+    notice: bool,
+) -> None:
+    monkeypatch.setitem(
+        sys.modules, "opower", SimpleNamespace(AggregateType=SimpleNamespace(DAY="day"))
+    )
+    await step(broker)
+    before = database.kept
+    utility = Utility(*codes)
+    entry = MockConfigEntry(domain="opower", state=ConfigEntryState.LOADED)
+    entry.add_to_hass(hass)
+    entry.runtime_data = utility
+    broker.follow_utility()
+    broker.follow_utility()
+    assert len(utility.listeners) == 1
+    await hass.async_block_till_done(wait_background_tasks=False)
+    await broker.check_plan()
+    assert database.kept == before + ((added,) if added else ())
+    assert bool(ir.async_get(hass).async_get_issue(DOMAIN, "plan_unclear")) is notice
+    await broker.stop()
+    assert not utility.listeners
+    entry.mock_state(hass, ConfigEntryState.NOT_LOADED)
+
+
 async def test_price_sensors(hass: HomeAssistant, broker: Broker, freezer: Any) -> None:
     await hass.config.async_set_time_zone("America/Los_Angeles")
     freezer.move_to("2026-12-23 01:30:00+00:00")
     await step(broker)
+    plan = hass.states.get("sensor.energy_broker_rate_plan")
+    assert (plan.state, plan.attributes["confirmed"]) == ("time_of_day", "assumed")
     assert hass.states.get("sensor.energy_broker_rate_period").state == "peak"
     assert hass.states.get("sensor.energy_broker_electricity_price").state == "0.1776"
     assert hass.states.get("sensor.energy_broker_export_price").state == "0.096"

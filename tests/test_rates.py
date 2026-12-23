@@ -9,9 +9,10 @@ from zoneinfo import ZoneInfo
 import pytest
 from homeassistant.util import dt as dt_util
 
-from custom_components.energy_broker.rates import PLANS, Period, holidays, next_change, rate
+from custom_components.energy_broker.rates import PLANS, Period, Plan, holidays, next_change, rate
 
 HERE = ZoneInfo("America/Los_Angeles")
+TIME_OF_DAY = (Plan(date(2000, 1, 1), "time_of_day", "assumed"),)
 
 
 @pytest.fixture(autouse=True)
@@ -39,7 +40,7 @@ def at_home() -> Iterator[None]:
     ],
 )
 def test_time_of_day(at: tuple[int, int, int, int], period: Period, buy: float) -> None:
-    found = rate("time_of_day", datetime(*at, tzinfo=HERE))
+    found = rate(TIME_OF_DAY, datetime(*at, tzinfo=HERE))
     assert found == (period, buy, 0.096 if at >= (2026, 6) else 0.074)
 
 
@@ -63,14 +64,26 @@ def test_every_plan_has_every_price() -> None:
     for plan in PLANS:
         for month in range(1, 13):
             for hour in range(24):
-                assert rate(plan, datetime(2026, month, 8, hour, tzinfo=HERE)).buy > 0
+                assert (
+                    rate(
+                        [TIME_OF_DAY[0]._replace(name=plan)],
+                        datetime(2026, month, 8, hour, tzinfo=HERE),
+                    ).buy
+                    > 0
+                )
 
 
 def test_next_change() -> None:
-    assert next_change("time_of_day", datetime(2026, 12, 22, 17, tzinfo=HERE)) == datetime(
+    assert next_change(TIME_OF_DAY, datetime(2026, 12, 22, 17, tzinfo=HERE)) == datetime(
         2026, 12, 22, 20, tzinfo=HERE
     )
     # Christmas is a Friday, so nothing changes until Monday.
-    assert next_change("time_of_day", datetime(2026, 12, 24, 20, tzinfo=HERE)) == datetime(
+    assert next_change(TIME_OF_DAY, datetime(2026, 12, 24, 20, tzinfo=HERE)) == datetime(
         2026, 12, 28, 17, tzinfo=HERE
     )
+
+
+def test_a_new_plan_leaves_the_past_alone() -> None:
+    plans = (*TIME_OF_DAY, Plan(date(2026, 7, 7), "low_use", "bill"))
+    assert rate(plans, datetime(2026, 7, 6, 23, tzinfo=HERE)).buy == 0.2139
+    assert rate(plans, datetime(2026, 7, 7, 0, tzinfo=HERE)).buy == 0.1920
