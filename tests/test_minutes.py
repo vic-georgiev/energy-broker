@@ -18,6 +18,7 @@ from pytest_socket import socket_allow_hosts
 
 from custom_components.energy_broker import store
 from custom_components.energy_broker.buffer import Batch
+from custom_components.energy_broker.events import Event
 from custom_components.energy_broker.store import Series, Store
 
 TRIAL = os.environ.get("ENERGY_TRIAL", "")
@@ -276,6 +277,24 @@ async def test_nothing_is_deleted_before_it_is_condensed(trial: Store) -> None:
     assert await trial.tidy(week, around, None) == 0
     assert await db.fetchval("SELECT count(*) FROM reading") == 0
     assert {row["quantity"] for row in await table(trial)} == {POWER, OTHER}
+
+
+async def test_what_goes_is_kept_around_an_outage(trial: Store) -> None:
+    """An outage over midnight: only the day that is deleted is copied."""
+    today = datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+    midnight = today - timedelta(days=7)
+    db = await trial._db()
+    [power] = await trial.ids([Series("span_local", "MAIN 40", POWER)])
+    await trial.add_event(Event("outage", "House", midnight, True))
+    await db.executemany(
+        "INSERT INTO reading (series_id, at, value) VALUES ($1, $2, 1)",
+        [(power, midnight + timedelta(minutes=n)) for n in (-20, -5, 5)],
+    )
+    with patch.object(trial, "_missing", return_value=0):
+        await trial.tidy(timedelta(days=7), timedelta(minutes=10), None)
+    kept = await db.fetch("SELECT at FROM event_reading")
+    assert [row["at"] for row in kept] == [midnight - timedelta(minutes=5)]
+    assert await db.fetchval("SELECT min(at) FROM reading") == midnight + timedelta(minutes=5)
 
 
 async def test_deletion_makes_no_minute_worse(trial: Store) -> None:

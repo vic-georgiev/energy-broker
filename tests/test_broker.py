@@ -397,7 +397,7 @@ async def open_settings(hass: HomeAssistant, broker: Broker, step: str) -> Any:
 async def test_settings_form(hass: HomeAssistant, broker: Broker) -> None:
     entry = broker.config_entry
     form = await open_settings(hass, broker, "storage")
-    chosen = {"reading_days": 3.0, "event_minutes": 5.0, "minute_days": 30.0}
+    chosen = {"reading_days": 365.0, "event_minutes": 5.0, "minute_days": 30.0}
     form = await hass.config_entries.options.async_configure(form["flow_id"], chosen)
     assert form["errors"] == {"minute_days": "minutes_needed"}
     form = await hass.config_entries.options.async_configure(
@@ -407,7 +407,7 @@ async def test_settings_form(hass: HomeAssistant, broker: Broker) -> None:
     await hass.async_block_till_done()
     assert entry.runtime_data is not broker
     assert entry.runtime_data.settings == {
-        "reading_days": 3,
+        "reading_days": 365,
         "event_minutes": 5,
         "minute_days": 0,
     }

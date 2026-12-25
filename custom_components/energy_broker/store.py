@@ -349,13 +349,13 @@ WITH hours AS (
 SELECT (100 * sum(span - smud) / nullif(sum(flow), 0))::float8 FROM week HAVING count(*) = 168
 """
 
-# Keeps the readings around the beginning and the end of what needs them.
+# Keeps the readings that are about to go, around the beginning and the end of what needs them.
 KEEP = """
 INSERT INTO event_reading (at, series_id, value)
 SELECT reading.at, series_id, value
 FROM event CROSS JOIN LATERAL (VALUES (event.at), (ended)) AS edge (moment)
 JOIN reading ON reading.at BETWEEN moment - $1::interval AND moment + $1::interval
-WHERE kind = ANY($2::text[])
+WHERE kind = ANY($2::text[]) AND reading.at < $3
   AND event.at > (SELECT min(at) FROM reading) - interval '30 days'
 ON CONFLICT DO NOTHING
 """
@@ -879,7 +879,7 @@ class Store:
         before = (datetime.now(UTC) - readings).replace(hour=0, minute=0, second=0, microsecond=0)
         missing = await self._missing(before)
         async with db.acquire() as one, one.transaction():
-            await one.execute(KEEP, around, list(DETAILED))
+            await one.execute(KEEP, around, list(DETAILED), before)
             if not missing:
                 await one.execute(
                     "SELECT drop_chunks('reading', older_than => $1::timestamptz)", before

@@ -57,7 +57,7 @@ def _number(least: int, most: int, unit: str, mode: NumberSelectorMode) -> Any:
 LEAST_MINUTE_DAYS = 60
 SETTINGS = vol.Schema(
     {
-        vol.Required(READING_DAYS): _number(1, 90, "days", NumberSelectorMode.SLIDER),
+        vol.Required(READING_DAYS): _number(1, 365, "days", NumberSelectorMode.SLIDER),
         vol.Required(EVENT_MINUTES): _number(1, 60, "minutes", NumberSelectorMode.SLIDER),
         vol.Required(MINUTE_DAYS): _number(0, 3650, "days", NumberSelectorMode.BOX),
     }

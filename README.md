@@ -49,7 +49,7 @@ The gear beside **Energy broker** under **Devices & services** opens them. **How
 
 | Setting | Meaning | At first |
 |---|---|---|
-| Keep second-by-second readings | 1 to 90 days; older days are deleted for good | 7 days |
+| Keep second-by-second readings | 1 to 365 days; older days are deleted for good | 7 days |
 | Keep around outages and overloads | Every reading this long around their beginning and end stays | 10 minutes |
 | Keep energy by the minute | 0 for ever, or at least 60 days | 0 |
 
