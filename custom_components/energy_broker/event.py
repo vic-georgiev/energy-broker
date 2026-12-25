@@ -9,7 +9,7 @@ from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from . import BrokerConfigEntry, events
 from .entity import BrokerEntity
 
-_LASTING = (events.OUTAGE, events.GRID_SERVICE, events.PANEL_SILENT)
+_LASTING = (events.OUTAGE, events.GRID_SERVICE, events.BATTERY_HELD, events.PANEL_SILENT)
 
 
 async def async_setup_entry(

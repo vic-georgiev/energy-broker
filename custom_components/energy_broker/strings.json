@@ -99,6 +99,8 @@
               "outage_ended": "Outage ended",
               "grid_service_started": "Grid service started",
               "grid_service_ended": "Grid service ended",
+              "battery_held_started": "Battery held full",
+              "battery_held_ended": "Battery no longer held full",
               "panel_silent_started": "Panel went silent",
               "panel_silent_ended": "Panel is back",
               "overload": "Overload"
@@ -128,6 +130,10 @@
     "minutes_missing": {
       "title": "Old readings are not being deleted",
       "description": "{minutes} minutes of the oldest readings are not condensed yet, so those readings are kept for now. The energy broker tries again every six hours. If this stays, look for \"condensed\" in the log; the database on the NAS keeps growing meanwhile."
+    },
+    "tesla_silent": {
+      "title": "Nothing is heard from the Powerwall",
+      "description": "The Powerwall TEDAPI integration has reported nothing for ten minutes, or is switched off. Everything from SPAN goes on being recorded. Look at Settings > Devices & services > Powerwall TEDAPI."
     }
   },
   "options": {

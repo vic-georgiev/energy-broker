@@ -23,7 +23,7 @@ from homeassistant.helpers.typing import ConfigType
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 
-from . import costs, events, plans, power, rates, span_cloud, statistics, utility
+from . import costs, events, plans, power, rates, span_cloud, statistics, tesla, utility
 from .buffer import Batch, Buffer
 from .journal import Journal
 from .span_local import PanelTap, coordinator, panel_entries
@@ -120,6 +120,8 @@ class Broker(DataUpdateCoordinator[Status]):
         self._heard: dict[str, float] = {}
         self._known: dict[Series, int] = {}
         self._taps: dict[str, PanelTap] = {}
+        self._tesla = tesla.TeslaTap(self._number, self.add)
+        self._started = time.time()
         self._writing = asyncio.Lock()
         self._nas = False
         self._oldest: float | None = None
@@ -133,13 +135,20 @@ class Broker(DataUpdateCoordinator[Status]):
         self._utility: Any = None
         self._leave_utility: CALLBACK_TYPE | None = None
         self._events: list[events.Event] = []
+        self._signs = events.Signs()
+        self._settings: list[tesla.Setting] = []
+        self._set: dict[str, str] = {}
         self._active: dict[tuple[str, str], bool] = {}
         self._on_event: list[Callable[[events.Event], None]] = []
         self._saved_events: Saved[list[list[Any]]] = Saved(hass, 1, f"{DOMAIN}.events")
 
     def _number(self, series: Series) -> int:
         number = self._known.setdefault(series, len(self._known))
-        if power.wanted(series):
+        if power.wanted(series) and number not in self._averaged:
+            # A circuit renamed in the SPAN app goes on under its new name only.
+            for old in [n for n, one in self._averaged.items() if one[:3] == series[:3]]:
+                del self._averaged[old]
+                self._means.forget(old)
             self._averaged[number] = series
         return number
 
@@ -166,6 +175,7 @@ class Broker(DataUpdateCoordinator[Status]):
             tap = self._taps.setdefault(entry_id, PanelTap(self._number, self.add))
             source = coordinator(entry)
             tap.watch(getattr(source.client, "adapter", None) if source else None)
+        self._tesla.read(self.hass)
 
     @callback
     def on_event(self, listener: Callable[[events.Event], None]) -> CALLBACK_TYPE:
@@ -195,9 +205,13 @@ class Broker(DataUpdateCoordinator[Status]):
             self.happened(found)
 
     def watch(self) -> None:
-        """Look for events."""
-        for event in events.seen(self.hass):
+        """Look for events and changed settings."""
+        for event in self._signs.seen(self.hass):
             self.happened(event)
+        for setting in tesla.settings(self.hass):
+            if self._set.get(setting.name) != setting.value:
+                self._set[setting.name] = setting.value
+                self._settings.append(setting)
         now = time.time()
         titles = {entry.entry_id: entry.title for entry in panel_entries(self.hass)}
         for entry_id, tap in self._taps.items():
@@ -245,6 +259,9 @@ class Broker(DataUpdateCoordinator[Status]):
                 self._unsaved = Batch()
                 if self._events:
                     await self._write_events()
+                while self._settings:
+                    await self.store.add_setting(*self._settings[0])
+                    self._settings.pop(0)
                 if not self.plans:
                     await self._load_plans()
                 self._nas = True
@@ -307,6 +324,12 @@ class Broker(DataUpdateCoordinator[Status]):
             what=", ".join((*(() if self._nas else ("NAS",)), *silent)),
         )
 
+        # The panels go on without Tesla, so it has a notice of its own.
+        self._notice(
+            "tesla_silent",
+            bool(tesla.entries(self.hass))
+            and now - max(self._tesla.last, self._started) > NOTICE_AFTER,
+        )
         self._notice("prices_out_of_date", dt_util.as_local(hour).date() > rates.KNOWN_UNTIL)
 
     def _notice(self, name: str, wrong: bool, **details: str) -> None:
@@ -331,8 +354,8 @@ class Broker(DataUpdateCoordinator[Status]):
             self.listen()
             self.watch()
             now = time.time()
-            # An event does not wait for the hour.
-            if now >= self._write_at or (self._events and self._nas):
+            # An event or a changed setting does not wait for the hour.
+            if now >= self._write_at or (self._nas and (self._events or self._settings)):
                 hourly = now >= self._write_at
                 await self.write()
                 self._write_at = next_write(now) if self._nas else now + MINUTE

@@ -32,8 +32,8 @@ WH_PER_THERM = 29_307.1
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS series (
     id       integer GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
-    source   text NOT NULL,       -- who measured it: 'span_local', 'span_cloud', 'opower', or 'house'
-    device   text NOT NULL,       -- 'MAIN 40', 'MAIN 16', 'SMUD', 'PG&E'
+    source   text NOT NULL,       -- who measured it: 'span_local', 'span_cloud', 'tesla', 'opower', or 'house'
+    device   text NOT NULL,       -- 'MAIN 40', 'MAIN 16', 'Powerwall', 'SMUD', 'PG&E'
     quantity text NOT NULL,       -- 'circuit 21/23 meter/active-power', 'circuit-21', 'grid'
     name     text,                -- the circuit's name in the SPAN app
     spaces   smallint[],          -- its breaker spaces, the same in every source
@@ -77,8 +77,8 @@ CREATE TABLE IF NOT EXISTS energy (
 CREATE TABLE IF NOT EXISTS event (
     at     timestamptz NOT NULL,
     ended  timestamptz,            -- null while it lasts
-    kind   text        NOT NULL,   -- 'outage', 'grid_service', 'overload', 'panel_silent'
-    device text        NOT NULL,   -- who noticed: 'MAIN 40', 'Powerwall', or the circuit
+    kind   text        NOT NULL,   -- 'outage', 'grid_service', 'battery_held', 'overload', 'panel_silent'
+    device text        NOT NULL,   -- 'House', 'Powerwall', the panel or the circuit
     detail text,
     PRIMARY KEY (kind, device, at)
 );
@@ -95,6 +95,15 @@ CREATE TABLE IF NOT EXISTS event_reading (
     tsdb.chunk_interval = '1 month',
     tsdb.segmentby = 'series_id',
     tsdb.orderby = 'at'
+);
+
+-- What something is set to: one row for each change, words included.
+CREATE TABLE IF NOT EXISTS setting (
+    at     timestamptz NOT NULL,
+    source text        NOT NULL,   -- 'tesla'
+    name   text        NOT NULL,   -- 'operation_mode', 'backup_reserve'
+    value  text        NOT NULL,
+    PRIMARY KEY (source, name, at)
 );
 
 -- Which rate plan held from which day on: one row for each change.
@@ -134,6 +143,10 @@ SELECT start, device, quantity, name, period,
     wh_in / 1000 * coalesce(used, buy) AS paid
 FROM energy JOIN series ON id = series_id JOIN price USING (start)
 WHERE source = 'house' AND seconds = 3600;
+
+-- Up to 0.6 a panel's own name was kept, which is where the house is.
+UPDATE series SET name = NULL
+WHERE source = 'span_local' AND quantity LIKE 'panel %' AND name IS NOT NULL;
 """
 
 # What SPAN calls the battery's breaker, and the panel it is in.
@@ -174,6 +187,34 @@ WITH meter AS (
 )
 INSERT INTO energy AS old (series_id, start, seconds, wh_in, wh_out)
 SELECT $3::int, start, 3600, wh_in, wh_out FROM hours WHERE wh_in >= 0 AND wh_out >= 0
+"""
+
+# The battery's hours as Tesla counts them, from its lifetime counters, with the same care. They
+# stand beside SPAN's, which count at the breaker, and are in no total of the house.
+TESLA_HOURS = """
+WITH counter AS (
+    SELECT max(id) FILTER (WHERE quantity = 'battery_energy_charged') AS into_id,
+        max(id) FILTER (WHERE quantity = 'battery_energy_discharged') AS out_id,
+        max(id) FILTER (WHERE quantity = 'battery_power') AS power_id
+    FROM series WHERE source = 'tesla'
+), ends AS (
+    SELECT ending,
+        EXISTS (SELECT FROM reading WHERE series_id = power_id
+            AND at <= ending AND at > ending - interval '10 minutes') AS heard,
+        (SELECT value FROM reading WHERE series_id = into_id AND at <= ending
+            ORDER BY at DESC LIMIT 1) AS total_in,
+        (SELECT value FROM reading WHERE series_id = out_id AND at <= ending
+            ORDER BY at DESC LIMIT 1) AS total_out
+    FROM counter, generate_series($1::timestamptz, now(), interval '1 hour') AS ending
+), hours AS (
+    SELECT lag(ending) OVER w AS start, heard AND lag(heard) OVER w AS heard,
+        (total_in - lag(total_in) OVER w) * 1000 AS wh_in,
+        (total_out - lag(total_out) OVER w) * 1000 AS wh_out
+    FROM ends WINDOW w AS (ORDER BY ending)
+)
+INSERT INTO energy AS old (series_id, start, seconds, wh_in, wh_out)
+SELECT $2::int, start, 3600, wh_in, wh_out FROM hours
+WHERE heard AND wh_in >= 0 AND wh_out >= 0
 """
 
 # Every circuit's hours. SPAN names a circuit's minute by its end, and its hour by its start.
@@ -570,7 +611,8 @@ class Store:
         found = await db.fetchrow(minutes.MISSING, before, kinds)
         if found["minutes"]:
             try:
-                await self._condense(found["first"], found["last"] + timedelta(minutes=1))
+                # Well past the last one, to see whether a silence began there.
+                await self._condense(found["first"], found["last"] + CONDENSED_AGAIN)
             except UNAVAILABLE as err:
                 _LOGGER.warning("The oldest readings could not be condensed: %s", err)
             found = await db.fetchrow(minutes.MISSING, before, kinds)
@@ -623,9 +665,10 @@ class Store:
 
     async def refresh_hours(self) -> int:
         """Bring the best hours up to date; return how many were new or revised."""
-        main, rebuilt, solar, load, grid, spread = await self.ids(
+        main, tesla, rebuilt, solar, load, grid, spread = await self.ids(
             (
                 Series("span_local", HOUSE, "main"),
+                Series("tesla", "Powerwall", "battery"),
                 Series("calculated", HOUSE, "main", "Main meter, rebuilt from the circuits"),
                 Series("house", "house", "solar", "Solar"),
                 Series("house", "house", "load", "House load"),
@@ -646,6 +689,7 @@ class Store:
         await db.execute(CIRCUIT_SERIES)
         done = [
             await db.execute(MAIN_METER + REVISE, HOUSE, max(since, recent), main),
+            await db.execute(TESLA_HOURS + REVISE, max(since, recent), tesla),
             await db.execute(CIRCUITS + REVISE, since),
             await db.execute(
                 REBUILT + REVISE, min(since, recent - LATE), HOUSE, FED, OWN_WH, rebuilt
@@ -807,6 +851,22 @@ class Store:
             event.kind,
             event.device,
             event.detail,
+        )
+
+    async def add_setting(self, at: datetime, source: str, name: str, value: str) -> None:
+        """Store what something was set to, if that is new."""
+        await (await self._db()).execute(
+            """
+            INSERT INTO setting (at, source, name, value)
+            SELECT $1::timestamptz, $2::text, $3::text, $4::text
+            WHERE $4 IS DISTINCT FROM (
+                SELECT value FROM setting WHERE source = $2 AND name = $3 ORDER BY at DESC LIMIT 1)
+            ON CONFLICT DO NOTHING
+            """,
+            at,
+            source,
+            name,
+            value,
         )
 
     async def tidy(self, readings: timedelta, around: timedelta, metered: timedelta | None) -> int:

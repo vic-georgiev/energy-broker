@@ -36,14 +36,19 @@ async def async_setup_entry(
         ]
     )
     broker = entry.runtime_data
-    known: set[Series] = set()
+    known: dict[tuple[str, ...], Power] = {}
 
     @callback
     def add_new() -> None:
-        """Add a sensor for each power that is met for the first time."""
-        found = names(broker.data.power)
-        async_add_entities(Power(entry, one, found[one]) for one in found.keys() - known)
-        known.update(found)
+        """Add a sensor for each power that is met for the first time, and follow its name."""
+        new = []
+        for series, name in names(broker.data.power).items():
+            if (sensor := known.get(series[:3])) is None:
+                sensor = known[series[:3]] = Power(entry, series, name)
+                new.append(sensor)
+            elif sensor.series != series:
+                sensor.follow(series, name)
+        async_add_entities(new)
 
     entry.async_on_unload(broker.async_add_listener(add_new))
 
@@ -155,15 +160,19 @@ class Power(BrokerEntity, SensorEntity):
     def __init__(self, entry: BrokerConfigEntry, series: Series, name: str) -> None:
         """Name it after its circuit."""
         super().__init__(entry, f"{series.device} {series.quantity}")
-        self._series = series
+        self.follow(series, name)
+
+    def follow(self, series: Series, name: str) -> None:
+        """Show this series, by this name."""
+        self.series = series
         self._attr_name = name
 
     @property
     def available(self) -> bool:
         """Whether its panel is heard."""
-        return super().available and self._series in self.coordinator.data.power
+        return super().available and self.series in self.coordinator.data.power
 
     @property
     def native_value(self) -> int | None:
         """The average."""
-        return self.coordinator.data.power.get(self._series)
+        return self.coordinator.data.power.get(self.series)

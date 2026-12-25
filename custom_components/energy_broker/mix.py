@@ -6,8 +6,8 @@ from collections.abc import Iterable, Iterator
 from datetime import datetime
 from typing import NamedTuple
 
-# Tesla's figures for a Powerwall 3: what it holds, and what comes back of what goes in.
-CAPACITY = 13.5
+# Tesla's figures for a Powerwall 3 with one expansion pack: what it holds, and what comes back of what goes in.
+CAPACITY = 27.0
 RETURNED = 0.89
 
 

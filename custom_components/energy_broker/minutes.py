@@ -32,10 +32,18 @@ PRIVATE = ("info/latitude", "info/longitude", "status/postal-code")
 # second time, as `bess meter/active-power` with the opposite sign.
 DROPPED = (*PRIVATE, "power-flows/battery")
 
+# How long each source may say nothing before it counts as silent. A panel's main power changes
+# every second or two. Tesla is asked every 30 s and reports then, changed or not: this allows
+# two missed reports, and some delay.
+QUIET = {"span_local": 60, "tesla": 120}
+_QUIET = ", ".join(f"('{source}', interval '{seconds} s')" for source, seconds in QUIET.items())
+
+_SOURCES = ", ".join(f"'{source}'" for source in QUIET)
+
 SCHEMA = """
 -- Every minute of every reading, for good. The mean is weighted by how long each value held.
 -- `seconds` is how much of the minute is known, so energy is mean * seconds, never mean * 60.
--- No row means that the panel was not heard.
+-- No row means that the device was not heard.
 CREATE TABLE IF NOT EXISTS reading_minute (
     minute    timestamptz      NOT NULL,
     series_id integer          NOT NULL REFERENCES series,
@@ -63,42 +71,43 @@ CREATE TABLE IF NOT EXISTS fact (
 
 # The condensed minutes from $1 to $2, both whole minutes, without the kinds in $3.
 #
-# A panel publishes changes only, so a value holds until the next one; but not while the panel
-# is silent for over a minute, or Home Assistant is off: then nothing is known from the last
-# word to the next. A value from before $1 whose reading is already deleted is taken from its
-# last minute, if it was the same all through it.
-CONDENSED = """
-WITH local AS (
-    SELECT id, device, split_part(quantity, ' ', -1) <> ALL($3::text[]) AS wanted
-    FROM series WHERE source = 'span_local'
+# Only changes are recorded, so a value holds until the next one; but not while its device is
+# silent (`QUIET`), or Home Assistant is off: then nothing is known from the last word to the
+# next. A value from before $1 whose reading is already deleted is taken from its last minute,
+# if it was the same all through it.
+CONDENSED = f"""
+WITH heard_from (source, quiet) AS (VALUES {_QUIET}), local AS (
+    SELECT id, device, quiet, split_part(quantity, ' ', -1) <> ALL($3::text[]) AS wanted
+    FROM series JOIN heard_from USING (source)
 ), before AS (
-    SELECT id, device, wanted, last.at, last.value
+    SELECT id, device, quiet, wanted, last.at, last.value
     FROM local, LATERAL (SELECT at, value FROM reading WHERE series_id = id AND at < $1
                          ORDER BY at DESC LIMIT 1) AS last
 ), known AS (
-    SELECT id, device, wanted, at, value, true AS heard
+    SELECT id, device, quiet, wanted, at, value, true AS heard
     FROM local JOIN reading ON series_id = id WHERE at >= $1 AND at < $2
     UNION ALL
-    SELECT id, device, wanted, $1::timestamptz, value, false FROM before
+    SELECT id, device, quiet, wanted, $1::timestamptz, value, false FROM before
     UNION ALL
-    SELECT id, device, wanted, $1::timestamptz, last.mean, false
+    SELECT id, device, quiet, wanted, $1::timestamptz, last.mean, false
     FROM local, LATERAL (SELECT min, max, mean FROM reading_minute
                          WHERE series_id = id AND minute < $1 ORDER BY minute DESC LIMIT 1) AS last
     WHERE wanted AND last.min = last.max AND id NOT IN (SELECT id FROM before)
 ), beat AS (
-    SELECT device, at FROM known WHERE heard
-    UNION SELECT device, max(at) FROM before GROUP BY device
+    SELECT device, quiet, at FROM known WHERE heard
+    UNION SELECT device, quiet, max(at) FROM before GROUP BY device, quiet
 ), gap AS (
-    SELECT device, at,
-        (at - lag(at) OVER (PARTITION BY device ORDER BY at) > interval '60 seconds') IS TRUE AS new
+    SELECT device, quiet, at,
+        (at - lag(at) OVER (PARTITION BY device ORDER BY at) > quiet) IS TRUE AS new
     FROM beat
 ), numbered AS (
-    SELECT device, at, count(*) FILTER (WHERE new) OVER (PARTITION BY device ORDER BY at) AS number
+    SELECT device, quiet, at,
+        count(*) FILTER (WHERE new) OVER (PARTITION BY device ORDER BY at) AS number
     FROM gap
 ), awake AS (
     SELECT device, min(at) AS began,
-        CASE WHEN $2 - max(at) <= interval '60 seconds' THEN $2 ELSE max(at) END AS ended
-    FROM numbered GROUP BY device, number
+        CASE WHEN $2 - max(at) <= quiet THEN $2 ELSE max(at) END AS ended
+    FROM numbered GROUP BY device, quiet, number
 ), span AS (
     SELECT id, device, at, value, heard,
         coalesce(lead(at) OVER (PARTITION BY id ORDER BY at, heard), $2) AS until
@@ -147,11 +156,11 @@ SELECT at, series_id, value FROM (
 KEEP_FACTS = "INSERT INTO fact (at, series_id, value)" + CHANGED_FACTS + "ON CONFLICT DO NOTHING"
 
 # Minutes before $1 that have readings and are not condensed: how many, and the first and last.
-MISSING = """
+MISSING = f"""
 SELECT count(*) AS minutes, min(minute) AS first, max(minute) AS last FROM (
     SELECT DISTINCT series_id, date_trunc('minute', at) AS minute
     FROM reading JOIN series ON id = series_id
-    WHERE source = 'span_local' AND split_part(quantity, ' ', -1) <> ALL($2::text[]) AND at < $1
+    WHERE source IN ({_SOURCES}) AND split_part(quantity, ' ', -1) <> ALL($2::text[]) AND at < $1
 ) AS due
 WHERE NOT EXISTS (
     SELECT FROM reading_minute done

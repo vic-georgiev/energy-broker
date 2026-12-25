@@ -79,9 +79,10 @@ SMUD's Critical Peak events are not known to the broker, so their extra price is
 
 ## Reading the data
 
-- `reading`: panels publish changes only, so a value holds until the next one.
+- `reading`: only changes are recorded, so a value holds until the next one. The battery's power
+  is there for every report of Tesla's, also when it is the same.
 - `reading_minute`: every minute of the readings, for good. `seconds` is how much of the minute is
-  known, so energy is `mean * seconds`, never `mean * 60`. No row: the panel was not heard.
+  known, so energy is `mean * seconds`, never `mean * 60`. No row: the panel or the Powerwall was not heard.
   Readings are deleted only once their minutes are here.
 - `fact`: breaker ratings and other numbers that hardly ever change: the first value, each change.
 - `energy`: a total uses one `source` and one `seconds`, never several together. Source
@@ -93,6 +94,9 @@ SMUD's Critical Peak events are not known to the broker, so their extra price is
   a cost, and not in `hourly`.
 - `rate_plan`, `price` and `utility_cost`: the plans, the hourly prices that follow from them, and
   PG&E's daily gas costs.
+- Source `tesla`: the battery as Tesla counts it, from the Powerwall TEDAPI integration, which is
+  only read. It differs from SPAN's battery breaker and is in no total of the house.
+- `setting`: what the Powerwall was set to, one row for each change.
 - `event` and `event_reading`: what happened, and every reading around outages and overloads.
 - The last hour may still be waiting in Home Assistant. Reloading the integration writes it.
 - A circuit has the same `spaces` in every source.

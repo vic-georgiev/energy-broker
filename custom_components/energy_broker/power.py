@@ -51,6 +51,11 @@ class Means:
         self._close(series, at)
         self._now[series] = (at, value)
 
+    def forget(self, series: int) -> None:
+        """Drop a series that ended."""
+        self._now.pop(series, None)
+        self._sums.pop(series, None)
+
     def take(self, at: float) -> dict[int, float]:
         """Return each average since the last call, and start again."""
         for series in self._now:

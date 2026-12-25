@@ -25,6 +25,8 @@ START = datetime(2026, 12, 1, 10, tzinfo=UTC)
 POWER = "circuit 1 meter/active-power"
 OTHER = "circuit 2 meter/active-power"
 RATING = "circuit 1 breaker/rating"
+BATTERY = "battery_power"
+DEVICES = {"span_local": "MAIN 40", "tesla": "Powerwall"}
 
 
 class Case(NamedTuple):
@@ -34,6 +36,7 @@ class Case(NamedTuple):
     until: int
     found: dict[tuple[str, int], tuple[float, float, float, float]]
     stored: list[tuple[str, int, float, float, float]] = []
+    source: str = "span_local"
 
 
 def heard(first: float, last: float, series: str = OTHER) -> list[tuple[str, float, float]]:
@@ -96,6 +99,27 @@ CASES = {
         [(POWER, -1, 7, 7, 7)],
     ),
     "deleted, and not constant": Case(heard(0, 60), 1, {}, [(POWER, -1, 7, 6, 8)]),
+    # Tesla reports every 30 s, also when the battery does nothing.
+    "Tesla, idle for an hour": Case(
+        [("battery_soe", 0, 84.9), *((BATTERY, 30 * n, 0) for n in range(121))],
+        60,
+        {(BATTERY, minute): (60, 0, 0, 0) for minute in range(60)}
+        | {("battery_soe", minute): (60, 84.9, 84.9, 84.9) for minute in range(60)},
+        source="tesla",
+    ),
+    # The reports of 0:30 and 1:00 are missed, and the one of 1:30 is late.
+    "Tesla, two reports missed": Case(
+        [(BATTERY, 0, 600), (BATTERY, 95, 600), (BATTERY, 120, 600)],
+        2,
+        {(BATTERY, 0): (60, 600, 600, 600), (BATTERY, 1): (60, 600, 600, 600)},
+        source="tesla",
+    ),
+    "Tesla, silent": Case(
+        [(BATTERY, 0, 600), (BATTERY, 30, 600), (BATTERY, 210, 600), (BATTERY, 240, 600)],
+        4,
+        {(BATTERY, 0): (30, 600, 600, 600), (BATTERY, 3): (30, 600, 600, 600)},
+        source="tesla",
+    ),
     "a new kind of number": Case(
         [("circuit 1 sensor/humidity", 0, 40), (RATING, 0, 20), *heard(0, 60)],
         1,
@@ -125,6 +149,8 @@ def check(case: Case, rows: list[Any]) -> None:
         assert found[key] == pytest.approx(expected), key
 
 
+TABLES = ("series", "energy", "reading", "event", "event_reading", "setting")
+
 if not TRIAL:
     pytestmark = pytest.mark.skip(reason="ENERGY_TRIAL names no database")
 
@@ -139,22 +165,20 @@ async def trial(socket_enabled: None) -> AsyncIterator[Store]:
     found = Store(address)
     # Only the tables that take part.
     parts = store.SCHEMA.split("CREATE TABLE IF NOT EXISTS ")[1:]
-    needed = [
-        one for one in parts if one.split()[0] in ("series", "reading", "event", "event_reading")
-    ]
+    needed = [one for one in parts if one.split()[0] in TABLES]
     with patch.object(
         store, "SCHEMA", "".join("CREATE TABLE IF NOT EXISTS " + one for one in needed)
     ):
         db = await found._db()
-        await db.execute(
-            "TRUNCATE series, reading, reading_minute, fact, event, event_reading CASCADE"
-        )
+        await db.execute(f"TRUNCATE {', '.join(TABLES)}, reading_minute, fact CASCADE")
         yield found
     await found.close()
 
 
-async def fill(trial: Store, readings: list[tuple[str, float, float]]) -> None:
-    known = [Series("span_local", "MAIN 40", one) for one in dict.fromkeys(r[0] for r in readings)]
+async def fill(
+    trial: Store, readings: list[tuple[str, float, float]], source: str = "span_local"
+) -> None:
+    known = [Series(source, DEVICES[source], one) for one in dict.fromkeys(r[0] for r in readings)]
     names = [one.quantity for one in known]
     batch = Batch()
     for name, seconds, value in readings:
@@ -183,7 +207,7 @@ async def test_minutes(trial: Store, name: str) -> None:
             least,
             most,
         )
-    await fill(trial, case.readings)
+    await fill(trial, case.readings, case.source)
     until = at(60 * case.until)
     assert await trial.condense(until)
     check(case, await table(trial))
@@ -273,3 +297,79 @@ async def test_deletion_makes_no_minute_worse(trial: Store) -> None:
     )
     assert await trial.condense(until, at(0)) == 0
     assert [tuple(row) for row in await table(trial)] == before
+
+
+async def test_teslas_readings_wait_for_their_minutes(trial: Store) -> None:
+    """The panel's minutes are all there, Tesla's are not: nothing may go."""
+    await fill(trial, [(POWER, 0, 100), *heard(0, 600)])
+    await trial.condense(at(660))
+    await fill(trial, [(BATTERY, 30 * n, 0) for n in range(21)], "tesla")
+    db = await trial._db()
+    week, around = timedelta(days=7), timedelta(minutes=10)
+    with patch.object(trial, "_condense", side_effect=asyncpg.PostgresError("no")):
+        assert await trial.tidy(week, around, None) == 11
+    assert await db.fetchval("SELECT count(*) FROM reading") == 62 + 21
+    assert await trial.tidy(week, around, None) == 0
+    assert await db.fetchval("SELECT count(*) FROM reading") == 0
+    kept = [row for row in await table(trial) if row["quantity"] == BATTERY]
+    assert [row["minute"] for row in kept] == [at(60 * n) for n in range(11)]
+    assert sum(row["seconds"] for row in kept) == 600
+
+
+async def test_silence_of_one_is_not_silence_of_the_other(trial: Store) -> None:
+    await fill(trial, [(POWER, 0, 100), *heard(0, 600)])
+    await fill(trial, [(BATTERY, 0, 50), (BATTERY, 30, 50)], "tesla")
+    await trial.condense(at(600))
+    known = {POWER: 0.0, BATTERY: 0.0, OTHER: 0.0}
+    for row in await table(trial):
+        known[row["quantity"]] += row["seconds"]
+    assert known == {POWER: 600, BATTERY: 30, OTHER: 600}
+
+
+async def test_teslas_hours(trial: Store) -> None:
+    """From the counters: a normal hour, one with a silence in it, one that starts silent, a reset."""
+    hour = 3600
+    counters = {
+        0: (100.0, 80.0),
+        1: (103.0, 80.0),
+        2: (103.0, 82.5),
+        4: (104.0, 83.0),
+        5: (0.5, 0.1),
+    }
+    readings = [(BATTERY, n * 30.0, 0.0) for n in range(121)]
+    readings += [(BATTERY, hour + n * 30.0, 0.0) for n in range(10)]
+    readings += [
+        (BATTERY, 2 * hour - 60, 0.0),
+        (BATTERY, 4 * hour - 30, 0.0),
+        (BATTERY, 5 * hour, 0.0),
+    ]
+    for number, (into, out) in counters.items():
+        readings += [
+            ("battery_energy_charged", number * hour - 45, into),
+            ("battery_energy_discharged", number * hour - 45, out),
+        ]
+    await fill(trial, sorted(readings, key=lambda one: one[1]), "tesla")
+    (number,) = await trial.ids([Series("tesla", "Powerwall", "battery")])
+    db = await trial._db()
+    for _ in range(2):
+        await db.execute(store.TESLA_HOURS + store.REVISE, at(0), number)
+    found = await db.fetch("SELECT start, wh_in, wh_out FROM energy ORDER BY start")
+    assert [(row["start"], row["wh_in"], row["wh_out"]) for row in found] == [
+        (at(0), pytest.approx(3000), 0),
+        (at(hour), 0, pytest.approx(2500)),
+    ]
+
+
+async def test_a_setting_is_stored_when_it_changes(trial: Store) -> None:
+    changes = ((0, "20.0"), (60, "20.0"), (120, "50.0"), (180, "50.0"), (240, "20.0"))
+    for seconds, value in changes:
+        await trial.add_setting(at(seconds), "tesla", "backup_reserve", value)
+    await trial.add_setting(at(240), "tesla", "operation_mode", "autonomous")
+    rows = await (await trial._db()).fetch(
+        "SELECT at, value FROM setting WHERE name = 'backup_reserve' ORDER BY at"
+    )
+    assert [tuple(row) for row in rows] == [
+        (at(0), "20.0"),
+        (at(120), "50.0"),
+        (at(240), "20.0"),
+    ]

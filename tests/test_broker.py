@@ -46,6 +46,7 @@ class Database:
         self.away = False
         self.values: list[float] = []
         self.events: list[Event] = []
+        self.settings: list[tuple[str, str]] = []
         self.kept = (Plan(date(2000, 1, 1), "time_of_day", "assumed"),)
 
     async def add(self, _known: Any, batch: Any) -> None:
@@ -57,6 +58,11 @@ class Database:
         if self.away:
             raise ConnectionRefusedError
         self.events.append(event)
+
+    async def add_setting(self, _at: datetime, _source: str, name: str, value: str) -> None:
+        if self.away:
+            raise ConnectionRefusedError
+        self.settings.append((name, value))
 
     async def plans(self, *_: Any) -> tuple[Plan, ...]:
         if self.away:
@@ -75,6 +81,7 @@ def database() -> Iterator[Database]:
     with (
         patch.object(Store, "add_readings", side_effect=found.add),
         patch.object(Store, "add_event", side_effect=found.add_event),
+        patch.object(Store, "add_setting", side_effect=found.add_setting),
         patch.object(Store, "plans", side_effect=found.plans),
         patch.object(Store, "add_plan", side_effect=found.add_plan),
         patch.object(Store, "set_prices", return_value=0),
@@ -280,6 +287,37 @@ async def test_power_by_the_minute(hass: HomeAssistant, broker: Broker, freezer:
     assert {hass.states.get(one.entity_id).state for one in circuits} == {"unavailable"}
 
 
+async def test_a_renamed_circuit_keeps_its_sensor(
+    hass: HomeAssistant, broker: Broker, freezer: Any, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The SPAN integration builds a new adapter when a name changes in the SPAN app."""
+
+    async def minute(source: Any, value: str) -> dict[str, Any]:
+        publish(source, value)
+        for _ in range(2):
+            freezer.tick(60)
+            publish(source, value)
+            await step(broker)
+        return {one.entity_id: one for one in hass.states.async_all("sensor")}
+
+    client = broker.panel.runtime_data.coordinator.client
+    before = await minute(client.adapter, "-150")
+    (sensor,) = [one for one, state in before.items() if state.state == "150"]
+    for name, watts in (("New name", "160"), ("Newer name", "170"), ("New name", "180")):
+        client.adapter = adapter()
+        circuit = next(
+            one
+            for one in client.adapter._children()
+            if one.description["type"].endswith(".circuit") and one.get_property("info", "spaces")
+        )
+        client.adapter.handle_message(f"ebus/5/{circuit.device_id}/info/name", name)
+        after = await minute(client.adapter, f"-{watts}")
+        assert after.keys() == before.keys()
+        assert after[sensor].state == watts
+        assert after[sensor].name.endswith(name)
+    assert "unique IDs" not in caplog.text
+
+
 def grid_sensor(hass: HomeAssistant, broker: Broker) -> str:
     """The SPAN integration's sensor that tells whether the panel is on the grid."""
     return (
@@ -312,11 +350,11 @@ async def test_an_outage_is_kept_and_told_once(
         hass.states.async_set(sensor, state)
         await step(broker)
     assert [(one.kind, one.device, one.active) for one in database.events] == [
-        (OUTAGE, "MAIN 40", True),
-        (OUTAGE, "MAIN 40", False),
+        (OUTAGE, "House", True),
+        (OUTAGE, "House", False),
     ]
     told = hass.states.get("event.energy_broker_power_event").attributes
-    assert (told["event_type"], told["device"]) == ("outage_ended", "MAIN 40")
+    assert (told["event_type"], told["device"]) == ("outage_ended", "House")
 
 
 async def test_events_wait_for_the_nas_through_a_restart(

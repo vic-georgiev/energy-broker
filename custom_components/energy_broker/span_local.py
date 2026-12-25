@@ -62,7 +62,9 @@ def devices(adapter: Any) -> dict[str, tuple[str, str | None, tuple[int, ...] | 
             number += 1
             label = f"{base} #{number}"
         taken.add(label)
-        found[device.device_id] = (label, device.get_property("info", "name"), spaces or None)
+        # The panel's own name is where the house is.
+        name = None if device is root else device.get_property("info", "name")
+        found[device.device_id] = (label, name, spaces or None)
     return found
 
 
